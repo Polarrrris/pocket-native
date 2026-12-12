@@ -377,7 +377,7 @@ pub(super) fn key_registers() -> impl Iterator<Item = usize> {
 /// from its registers, the units enabled, those with their alpha apart and
 /// those reading a drawing in place, how its depth goes, and its lighting
 /// as the uniform block packs it.
-pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [bool; 3], depth_flags: u32, writes_depth: bool, lighting: Option<&[u32]>) -> ([u32; FRAGMENT_CONSTANTS], Vec<u32>) {
+pub(crate) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [bool; 3], depth_flags: u32, writes_depth: bool, lighting: Option<&[u32]>) -> ([u32; FRAGMENT_CONSTANTS], Vec<u32>) {
     let mut constants = [0u32; FRAGMENT_CONSTANTS];
     for (i, base) in STAGE_REGISTERS.into_iter().enumerate() {
         constants[i] = r[base] & 0x0FFF_0FFF;
@@ -401,7 +401,7 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
     (constants, lighting.map_or_else(Vec::new, lighting_shape))
 }
 
-pub(super) fn generic_constants(constants: &[u32; FRAGMENT_CONSTANTS]) -> [u32; FRAGMENT_CONSTANTS] {
+pub(crate) fn generic_constants(constants: &[u32; FRAGMENT_CONSTANTS]) -> [u32; FRAGMENT_CONSTANTS] {
     let mut generic = [0u32; FRAGMENT_CONSTANTS];
     generic[25] = constants[25] & 0x400;
     generic[26] = constants[26];

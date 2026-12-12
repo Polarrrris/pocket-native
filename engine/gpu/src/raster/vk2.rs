@@ -10,6 +10,7 @@ use ash::vk;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod pica;
 #[cfg(test)]
 mod tests;
 
@@ -87,6 +88,8 @@ pub(crate) struct State {
     pub(crate) topology: vk::PrimitiveTopology,
     pub(crate) viewport: [f32; 4],
     pub(crate) scissor: [i32; 4],
+    /// where the depth range ends, as glDepthRangef takes it
+    pub(crate) depth_range: (f32, f32),
 }
 
 pub(crate) struct Draw<'a> {
@@ -751,7 +754,7 @@ impl Gpu {
         unsafe {
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
             let [x, y, width, height] = state.viewport;
-            device.cmd_set_viewport(commands, 0, &[vk::Viewport { x, y, width, height, min_depth: 0.0, max_depth: 1.0 }]);
+            device.cmd_set_viewport(commands, 0, &[vk::Viewport { x, y, width, height, min_depth: state.depth_range.0, max_depth: state.depth_range.1 }]);
             let [x, y, width, height] = state.scissor;
             device.cmd_set_scissor(commands, 0, &[vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: width as u32, height: height as u32 } }]);
             device.cmd_set_blend_constants(commands, &state.blend_constants);

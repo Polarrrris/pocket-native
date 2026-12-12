@@ -28,6 +28,7 @@ fn state() -> State {
         topology: vk::PrimitiveTopology::TRIANGLE_LIST,
         viewport: [0.0, 0.0, SIZE as f32, SIZE as f32],
         scissor: [0, 0, SIZE as i32, SIZE as i32],
+        depth_range: (0.0, 1.0),
     }
 }
 
@@ -86,5 +87,66 @@ fn the_gles_pixel_shader_draws_where_gl_would() {
             assert_eq!(at(5, SIZE / 2), [0; 4]);
             assert_eq!(at(5, SIZE - 1), [0; 4]);
         }
+    }
+}
+
+/// the registers of a plain textured draw come out as the state, the block
+/// and the constants that draw it
+#[test]
+fn registers_drive_the_pixel_shader() {
+    use crate::raster::DepthMap;
+    use crate::registers::*;
+    let shared = match SharedDevice::new() {
+        Ok(shared) => Arc::new(shared),
+        Err(error) => return eprintln!("skipped, {error}"),
+    };
+    let logic_ops = shared.logic_ops;
+    let mut gpu = Gpu::new(shared).expect("the layer starts");
+    let mut r = vec![0u32; 0x300];
+    // stage 0 multiplies texture 0 by the vertex colour
+    r[0x0C0] = 0x0003_0003;
+    r[0x0C2] = 0x0001_0001;
+    r[0x0C8] = 0x000F_000F;
+    r[0x0D0] = 0x000F_000F;
+    r[0x0D8] = 0x000F_000F;
+    r[0x0F0] = 0x000F_000F;
+    r[0x0F8] = 0x000F_000F;
+    r[REG_COLOR_BUFFER_WRITE] = 0xF;
+    r[REG_DEPTH_COLOR_MASK] = 0x1F00 | 0x51;
+    r[REG_DEPTH_STENCIL_WRITE] = 3;
+    // blending off leaves the logic op, which zero would make a clear
+    r[REG_LOGIC_OP] = 3;
+    let out = pica::output(&r, true, true, logic_ops);
+    assert_eq!((out.color_mask, out.blend.is_some(), out.stencil.is_some(), out.logic_op.is_some()), (0xF, false, false, false));
+    assert!(out.depth == Some((vk::CompareOp::LESS_OR_EQUAL, true)));
+    let depth_map = DepthMap { scale: -1.0, offset: 0.0, w_buffer: false };
+    let units = pica::Units { enabled: 1, ..Default::default() };
+    let mut words = Vec::new();
+    pica::uniforms(&r, units, &depth_map, false, None, &mut words);
+    assert_eq!(words.len(), pica::UNIFORM_WORDS);
+    let (writes_depth, depth_range) = pica::depth_range(&depth_map, false);
+
+    let color = gpu.create_texture(SIZE, SIZE, COLOR_FORMAT).unwrap();
+    let depth = gpu.create_texture(SIZE, SIZE, gpu.depth_format).unwrap();
+    let texture = gpu.create_texture(4, 4, COLOR_FORMAT).unwrap();
+    gpu.upload(texture, [0, 0, 4, 4], &[[200u8, 100, 40, 255]; 16].concat()).unwrap();
+    let vertex = gpu.module(VERTEX).unwrap();
+    let fragment = gpu.module(FRAGMENT).unwrap();
+    let uniforms: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let tables = vec![0u8; 64 << 10];
+    let sampler = gpu.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE).unwrap();
+    let data = vertices();
+    let arrays = [(layout(), data.as_slice())];
+    let state = State { blend: out.blend, logic_op: out.logic_op, color_mask: out.color_mask, depth: out.depth, stencil: out.stencil, depth_range, ..state() };
+    // the specialised program and the generic one draw the same
+    for generic in [false, true] {
+        let constants = pica::constants(&r, units, &depth_map, false, writes_depth, &words, false, generic);
+        let program = gpu.program(vertex, fragment, constants);
+        gpu.set_target(Some(color), Some(depth));
+        gpu.clear(Some([0.0; 4]), Some((1.0, 0))).unwrap();
+        let textures = [Some((texture, sampler)), None, None, None, None, None];
+        gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables }).unwrap();
+        let pixels = gpu.read_pixels(color, [5, 5, 1, 1]).unwrap();
+        assert!([200u8, 50, 10, 255].iter().zip(&pixels).all(|(a, b)| a.abs_diff(*b) <= 1), "generic {generic}: {pixels:?}");
     }
 }
