@@ -20,7 +20,8 @@ use std::thread;
 
 use ash::vk;
 
-use super::{BoundTexture, DepthMap, DrawnTexture, Screen, Wrap, TEXTURE_UNIT_BASES};
+use super::{BoundTexture, DepthMap, DrawnTexture, Packed, Screen, Wrap, TEXTURE_UNIT_BASES};
+use crate::texture::Packing;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pass {
@@ -243,6 +244,22 @@ struct Fetch {
     inputs: u16,
 }
 
+/// has ETC1 textures go to the GPU in their blocks, ETC2 holding every ETC1 block, when it
+/// samples those. ZAKURO_NO_ETC1 and ZAKURO_NO_ETC1A4 decode them like before
+fn keep_etc1_compressed(instance: &ash::Instance, physical: vk::PhysicalDevice) {
+    // safe bc the device is one of this instance's
+    let features = unsafe { instance.get_physical_device_features(physical) };
+    if features.texture_compression_etc2 != vk::TRUE || crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
+        return;
+    }
+    let split = !crate::switch("ZAKURO_NO_ETC1A4", "ETC1A4 textures decoded");
+    // the other packed formats this renderer doesn't take yet
+    crate::raster::PACKS_ETC1_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::raster::SAMPLES_ETC1.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::raster::SAMPLES_ETC1A4.store(split, std::sync::atomic::Ordering::Relaxed);
+    log::info!("ETC1 textures stay compressed");
+}
+
 /// an attribute of no array, read but from its defaults
 const NO_ARRAY: u8 = 17;
 
@@ -354,7 +371,9 @@ struct Set {
 
 /// the bindings of the draws' descriptor set, three textures, the uniforms, the tables, then the program,
 /// its uniforms and the inputs of a draw the GPU shades
-const BINDINGS: usize = 8;
+const BINDINGS: usize = 11;
+/// the first binding of the three ETC1A4 alphas
+const ALPHA_BINDING: usize = 8;
 
 /// a vertex array a draw read, what memory gave to tell if something wrote over it since,
 /// and where the heap has it once it was seen the same twice
@@ -386,6 +405,8 @@ struct Recorded {
     color_mask: u32,
     logic_op: Option<LogicOp>,
     views: [vk::ImageView; 3],
+    /// ETC1A4's alphas beside them, blank for a unit that has none
+    alphas: [vk::ImageView; 3],
     samplers: [vk::Sampler; 3],
     uniforms: u64,
     tables: u64,
@@ -1079,10 +1100,17 @@ struct Copied {
     used: u64,
 }
 
+/// a texture's in the cache, by the allocation that holds its blocks or its texels
+fn texture_key(bound: &BoundTexture) -> usize {
+    bound.packed.as_ref().map_or(Arc::as_ptr(&bound.texels) as *const u8, |(_, bytes)| Arc::as_ptr(bytes) as *const u8) as usize
+}
+
 struct Texture {
     image: Image,
-    /// holds the decoded texels the key points at, so the key stays theirs
-    _texels: Arc<[[u8; 4]]>,
+    /// ETC1A4's alphas, its colors in the image's blocks
+    alpha: Option<Image>,
+    /// holds the texels or blocks the key points at, so the key stays theirs
+    _held: (Arc<[[u8; 4]]>, Option<Packed>),
     used: u64,
 }
 
@@ -1905,17 +1933,17 @@ impl Hardware {
             }
 
             // the fragment stages', then the program, whatever else it reads and the vertex shader's inputs
-            let bindings: Vec<_> = (0..8)
+            let bindings: Vec<_> = (0..BINDINGS as u32)
                 .map(|binding| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding)
                         .descriptor_type(match binding {
-                            0..=2 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                            0..=2 | 8..=10 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                             3 => vk::DescriptorType::UNIFORM_BUFFER,
                             _ => vk::DescriptorType::STORAGE_BUFFER,
                         })
                         .descriptor_count(1)
-                        .stage_flags(if binding < 5 { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX })
+                        .stage_flags(if (5..8).contains(&binding) { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::FRAGMENT })
                 })
                 .collect();
             let set_layout = device
@@ -1950,6 +1978,7 @@ impl Hardware {
                 incoherent: false,
             };
             find_fetch_formats(&instance, physical);
+            keep_etc1_compressed(&instance, physical);
             let depth_format = depth_format(&instance, physical).ok_or("the GPU can't draw into a depth and stencil format")?;
             if depth_format == FLOAT_DEPTH_FORMAT {
                 log::info!("depth buffers are drawn in 32-bit floats standing for the console's 24 bits");
@@ -3173,15 +3202,17 @@ impl Hardware {
     /// the texture's image, uploaded the first time it's drawn w/, all its sizes,
     /// or a texture pack's picture in its place once it's been read,
     /// w/ the smallest of the picture's sizes to draw w/
-    fn texture(&mut self, bound: &BoundTexture) -> Result<(vk::ImageView, Option<u32>), String> {
+    fn texture(&mut self, bound: &BoundTexture) -> Result<(vk::ImageView, Option<vk::ImageView>, Option<u32>), String> {
         let size = (bound.width, bound.height);
         if let Some((view, smallest)) = bound.replacement.as_ref().and_then(|material| self.replacement(material, size)) {
-            return Ok((view, Some(smallest)));
+            return Ok((view, None, Some(smallest)));
         }
-        let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
+        // blocks and alphas, or decoded texels
+        let blocks = bound.packed.as_ref().filter(|(packing, _)| matches!(packing, Packing::Etc1 | Packing::Etc1A4));
+        let key = texture_key(bound);
         if let Some(texture) = self.textures.get_mut(&key) {
             texture.used = self.batch;
-            return Ok((texture.image.view, None));
+            return Ok((texture.image.view, texture.alpha.as_ref().map(|alpha| alpha.view), None));
         }
         self.mark(Work::Upload, false);
         self.end_rendering();
@@ -3189,39 +3220,67 @@ impl Hardware {
             bound.width,
             bound.height,
             bound.levels,
-            COLOR_FORMAT,
+            if blocks.is_some() { vk::Format::ETC2_R8G8B8_UNORM_BLOCK } else { COLOR_FORMAT },
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
         )?;
-        let size = bound.texels.len() as u64 * 4;
+        let alpha = match blocks {
+            Some((Packing::Etc1A4, _)) => Some(self.image_levels(
+                bound.width,
+                bound.height,
+                bound.levels,
+                vk::Format::R8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+            )?),
+            _ => None,
+        };
+        let size = blocks.map_or(bound.texels.len() * 4, |(_, bytes)| bytes.len()) as u64;
         let offset = self.stage(size, 16)?;
         let staging = self.ring(offset, size);
-        for (out, texel) in staging.as_chunks_mut::<4>().0.iter_mut().zip(bound.texels.iter()) {
-            *out = *texel;
+        match blocks {
+            Some((_, bytes)) => staging.copy_from_slice(bytes),
+            None => {
+                for (out, texel) in staging.as_chunks_mut::<4>().0.iter_mut().zip(bound.texels.iter()) {
+                    *out = *texel;
+                }
+            }
         }
-        // the sizes one after the other, each half the last
-        let regions: Vec<vk::BufferImageCopy> = (0..bound.levels)
-            .scan(offset, |start, level| {
-                let (width, height) = (bound.width >> level, bound.height >> level);
-                let region = vk::BufferImageCopy::default()
-                    .buffer_offset(*start)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D { width, height, depth: 1 });
-                *start += (width * height) as u64 * 4;
-                Some(region)
-            })
-            .collect();
+        // the sizes one after the other, each half the last, ETC1's blocks half a byte a texel
+        // and with ETC1A4 each size's alphas after its blocks
+        let region = |level: u32, start: u64| {
+            let (width, height) = (bound.width >> level, bound.height >> level);
+            vk::BufferImageCopy::default()
+                .buffer_offset(start)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(1),
+                )
+                .image_extent(vk::Extent3D { width, height, depth: 1 })
+        };
+        let (mut regions, mut alphas, mut start) = (Vec::new(), Vec::new(), offset);
+        for level in 0..bound.levels {
+            let texels = (bound.width >> level) as u64 * (bound.height >> level) as u64;
+            regions.push(region(level, start));
+            start += if blocks.is_some() { texels / 2 } else { texels * 4 };
+            if alpha.is_some() {
+                alphas.push(region(level, start));
+                start += texels;
+            }
+        }
         // safe bc we're recording, the regions lie inside the ring and the image
         unsafe {
             self.unfenced = true;
-            self.device.cmd_copy_buffer_to_image(self.commands, self.ring.buffer, image.image, vk::ImageLayout::GENERAL, &regions)
+            self.device.cmd_copy_buffer_to_image(self.commands, self.ring.buffer, image.image, vk::ImageLayout::GENERAL, &regions);
+            if let Some(alpha) = &alpha {
+                self.device.cmd_copy_buffer_to_image(self.commands, self.ring.buffer, alpha.image, vk::ImageLayout::GENERAL, &alphas);
+            }
         };
         self.uploads = true;
         let view = image.view;
-        self.textures.insert(key, Texture { image, _texels: bound.texels.clone(), used: self.batch });
-        Ok((view, None))
+        let alpha_view = alpha.as_ref().map(|alpha| alpha.view);
+        let held = (bound.texels.clone(), bound.packed.clone());
+        self.textures.insert(key, Texture { image, alpha, _held: held, used: self.batch });
+        Ok((view, alpha_view, None))
     }
 
     /// the image of a texture pack's picture for a texture of size, and the smallest of its sizes to draw w/,
@@ -4287,6 +4346,8 @@ impl Hardware {
         let mut views = [self.blank.view; 3];
         let mut twin_views = [self.blank.view; 3];
         let mut samplers = [vk::Sampler::null(); 3];
+        let mut alphas = [self.blank.view; 3];
+        let mut split = [false; 3];
         let mut enabled = 0;
         for (unit, bound) in draw.textures.iter().enumerate() {
             match bound {
@@ -4302,8 +4363,11 @@ impl Hardware {
                             Filtering::of(bound)
                         }
                         None => {
-                            let (view, picture) = self.texture(bound)?;
+                            let (view, alpha, picture) = self.texture(bound)?;
                             (views[unit], twin_views[unit]) = (view, view);
+                            if let Some(alpha) = alpha {
+                                (alphas[unit], split[unit]) = (alpha, true);
+                            }
                             match picture {
                                 Some(smallest) => Filtering::picture(bound, smallest),
                                 None => Filtering::of(bound),
@@ -4350,8 +4414,8 @@ impl Hardware {
         }
         let texture_config = (r[REG_TEXTURE_CONFIG] & !7) | enabled;
         words.extend([r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
-        for base in TEXTURE_UNIT_BASES {
-            words.extend([r[base + 2], r[base], 0, 0]);
+        for (base, split) in TEXTURE_UNIT_BASES.into_iter().zip(split) {
+            words.extend([r[base + 2] & 0x7FFF_FFFF | (split as u32) << 31, r[base], 0, 0]);
         }
         let depth_flags = depth_map.w_buffer as u32 | (shaded.is_some() as u32) << 1;
         // the depth map goes thru the viewport where it fits,
@@ -4550,6 +4614,7 @@ impl Hardware {
             color_mask,
             logic_op,
             views,
+            alphas,
             samplers,
             uniforms: uniform_offset,
             tables,
@@ -4593,6 +4658,15 @@ impl Hardware {
         for (slot, (&view, &sampler)) in bound.iter_mut().zip(r.views.iter().zip(&r.samplers)) {
             *slot = Some([vk::Handle::as_raw(view), vk::Handle::as_raw(sampler), 0]);
         }
+        let alpha_infos: [[vk::DescriptorImageInfo; 1]; 3] = std::array::from_fn(|unit| {
+            [vk::DescriptorImageInfo::default()
+                .sampler(r.samplers[unit])
+                .image_view(r.alphas[unit])
+                .image_layout(vk::ImageLayout::GENERAL)]
+        });
+        for (slot, (&view, &sampler)) in bound[ALPHA_BINDING..].iter_mut().zip(r.alphas.iter().zip(&r.samplers)) {
+            *slot = Some([vk::Handle::as_raw(view), vk::Handle::as_raw(sampler), 0]);
+        }
         bound[3] = Some([vk::Handle::as_raw(self.ring.buffer), r.uniforms, UNIFORM_SIZE]);
         bound[4] = Some([vk::Handle::as_raw(self.ring.buffer), r.tables, TABLES_SIZE]);
         if let Some(infos) = &vertex_infos {
@@ -4613,6 +4687,7 @@ impl Hardware {
             let write = vk::WriteDescriptorSet::default().dst_binding(binding as u32);
             writes[count] = match (binding, &vertex_infos) {
                 (0..=2, _) => write.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image_infos[binding]),
+                (ALPHA_BINDING.., _) => write.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&alpha_infos[binding - ALPHA_BINDING]),
                 (3, _) => write.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&uniform_info),
                 (4, _) => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
                 (_, Some(infos)) => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&infos[binding - 5]),
@@ -5232,7 +5307,7 @@ impl Hardware {
         if memory.is_some() {
             // the rows past the surface as memory has them, scaled up, the copy's rows run like memory's do
             self.texture(bound)?;
-            let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
+            let key = texture_key(bound);
             let from = self.textures.get(&key).ok_or("a texture reaching past the buffer drawn into it was not uploaded")?.image.image;
             self.end_rendering();
             self.barrier();
@@ -5927,6 +6002,9 @@ impl Hardware {
         for key in stale {
             if let Some(texture) = self.textures.remove(&key) {
                 self.destroy_image(&texture.image);
+                if let Some(alpha) = &texture.alpha {
+                    self.destroy_image(alpha);
+                }
             }
         }
         for twin in [false, true] {
@@ -6344,7 +6422,9 @@ impl Drop for Hardware {
             }
             self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             for texture in self.textures.values() {
-                self.destroy_image(&texture.image);
+                for image in [Some(&texture.image), texture.alpha.as_ref()].into_iter().flatten() {
+                    self.destroy_image(image);
+                }
             }
             for copy in self.copies.values().chain(self.twin_copies.values()) {
                 self.destroy_image(&copy.image);
@@ -6568,6 +6648,7 @@ pub(crate) fn render_device(
     // what the GPU shades counted along w/ its times
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
     let features = vk::PhysicalDeviceFeatures::default()
+        .texture_compression_etc2(supported.texture_compression_etc2 == vk::TRUE)
         .logic_op(logic_ops)
         .pipeline_statistics_query(statistics);
     // the cache control, to make a pipeline only when the disk cache has it, every Vulkan 1.3 device does

@@ -82,7 +82,7 @@ impl Sets {
 fn new_pool(device: &ash::Device) -> Result<vk::DescriptorPool, vk::Result> {
     let size = |ty, count| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(count * SETS);
     let sizes = [
-        size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 3),
+        size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 6),
         size(vk::DescriptorType::UNIFORM_BUFFER, 1),
         size(vk::DescriptorType::STORAGE_BUFFER, 5),
         size(vk::DescriptorType::STORAGE_IMAGE, 2),

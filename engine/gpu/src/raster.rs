@@ -1115,6 +1115,8 @@ struct Decoded {
 pub(crate) static SAMPLES_ETC1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// whether ETC1A4 goes to it so too, its alpha a texture apart.
 pub(crate) static SAMPLES_ETC1A4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// does the renderer take no packed format but ETC1's two
+pub(crate) static PACKS_ETC1_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// how many texels the cache holds before it starts over, 256 MiB of them.
 const CACHED_TEXELS: usize = 64 * 1024 * 1024;
@@ -1209,7 +1211,7 @@ impl TextureCache {
             .filter(|&(packing, _)| match packing {
                 crate::texture::Packing::Etc1 => SAMPLES_ETC1.load(std::sync::atomic::Ordering::Relaxed),
                 crate::texture::Packing::Etc1A4 => SAMPLES_ETC1A4.load(std::sync::atomic::Ordering::Relaxed),
-                _ => true,
+                _ => !PACKS_ETC1_ONLY.load(std::sync::atomic::Ordering::Relaxed),
             })
             .map(|(packing, bytes)| (packing, Arc::from(bytes)));
         let texels: Arc<[[u8; 4]]> = match packed {
@@ -2543,9 +2545,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     // the GPU samples textures packed, the software path decodes them
     #[cfg(all(feature = "gles", not(feature = "vulkan")))]
     let packs = resources.hardware.is_some();
-    // the Vulkan renderer only reads decoded texels
+    // Vulkan only ETC1's blocks, see PACKS_ETC1_ONLY
     #[cfg(feature = "vulkan")]
-    let packs = resources.hardware.as_ref().is_some_and(|hardware| !hardware.is_vulkan());
+    let packs = resources.hardware.is_some();
     #[cfg(not(feature = "gles"))]
     let packs = false;
     #[cfg(feature = "gles")]

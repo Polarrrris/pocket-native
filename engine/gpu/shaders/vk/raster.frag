@@ -61,6 +61,10 @@ layout(constant_id = 29) const uint DYNAMIC = 0u;
 layout(set = 0, binding = 0) uniform sampler2D texture0;
 layout(set = 0, binding = 1) uniform sampler2D texture1;
 layout(set = 0, binding = 2) uniform sampler2D texture2;
+// an ETC1A4 texture's alpha, its colors staying in their blocks above, bit 31 of the unit's config says
+layout(set = 0, binding = 8) uniform sampler2D alpha0;
+layout(set = 0, binding = 9) uniform sampler2D alpha1;
+layout(set = 0, binding = 10) uniform sampler2D alpha2;
 
 struct Light {
     vec4 specular0;
@@ -153,6 +157,15 @@ vec4 sample_unit(uint unit, highp vec2 uv) {
         sampled = texture(texture1, st);
     } else {
         sampled = texture(texture2, st);
+    }
+    if ((config & 0x80000000u) != 0u) {
+        if (unit == 0u) {
+            sampled.a = texture(alpha0, st).r;
+        } else if (unit == 1u) {
+            sampled.a = texture(alpha1, st).r;
+        } else {
+            sampled.a = texture(alpha2, st).r;
+        }
     }
     bool border_s = (wrap_s & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
     bool border_t = (wrap_t & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
