@@ -263,9 +263,10 @@ fn packed_format(packing: Packing) -> (vk::Format, vk::ComponentMapping, u64) {
     }
 }
 
-/// has textures go to the GPU in formats of their own size where it samples them: ETC1 in its
-/// blocks, ETC2 holding every one, and the 16 and 8 bit ones as they are. ZAKURO_NO_ETC1,
-/// ZAKURO_NO_ETC1A4 and ZAKURO_NO_SMALL_FORMATS decode them like before
+/// has ETC1 textures go to the GPU in their blocks where it samples them, ETC2 holding every
+/// one, ZAKURO_NO_ETC1 and ZAKURO_NO_ETC1A4 decoding them like before. ZAKURO_SMALL_FORMATS=1
+/// keeps the 16 and 8 bit ones as they are too: off, Super Mario 3D Land on the R36S stops
+/// sending pictures a few seconds in w/ it, why not yet known
 fn keep_textures_packed(instance: &ash::Instance, physical: vk::PhysicalDevice) {
     use std::sync::atomic::Ordering::Relaxed;
     // safe bc the device is one of this instance's
@@ -281,11 +282,8 @@ fn keep_textures_packed(instance: &ash::Instance, physical: vk::PhysicalDevice) 
         properties.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
     };
     let small = [Packing::Rgb565, Packing::Rgba5551, Packing::Rgba4, Packing::Luminance, Packing::LuminanceAlpha].into_iter().all(samples)
-        && !crate::switch("ZAKURO_NO_SMALL_FORMATS", "16 and 8 bit textures decoded");
+        && crate::switch("ZAKURO_SMALL_FORMATS", "16 and 8 bit textures stay as they are");
     crate::raster::PACKS_ETC1_ONLY.store(!small, Relaxed);
-    if small {
-        log::info!("16 and 8 bit textures stay as they are");
-    }
 }
 
 /// the stages that wait at a barrier. What the vertex stages read, arrays, indices and blocks,
