@@ -12,7 +12,14 @@ use crate::lighting::{Lighting, Tables};
 pub(crate) mod host;
 #[cfg(feature = "gles")]
 pub(crate) mod gles;
-#[cfg(feature = "gles")]
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+pub(crate) mod vulkan;
+#[cfg(feature = "vulkan")]
+mod backend;
+#[cfg(feature = "vulkan")]
+pub(crate) type HostRenderer = backend::Backend;
+#[cfg(all(feature = "gles", not(feature = "vulkan")))]
 pub(crate) type HostRenderer = gles::Gles;
 use crate::texture::TextureFormat;
 use crate::shader::{self, ShaderUnit, Vec4};

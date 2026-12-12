@@ -14,6 +14,12 @@ pub mod renderer;
 pub mod shader;
 pub mod tev;
 pub mod texture;
+#[cfg(feature = "vulkan")]
+mod device;
+#[cfg(feature = "vulkan")]
+mod instance;
+#[cfg(feature = "vulkan")]
+mod pattern;
 
 use format::ColorFormat;
 use registers::*;
@@ -21,6 +27,19 @@ pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
 #[cfg(feature = "gles")]
 pub use raster::gles::{compiling, compiling_stand_ins, loaded_programs, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
+
+/// a screen as a GPU image, for a presenter sharing the device.
+#[cfg(feature = "vulkan")]
+/// the Vulkan presenter draws straight from it when both share a device
+#[derive(Debug, Clone, Copy)]
+pub struct GpuScreen {
+    #[cfg(feature = "vulkan")]
+    pub(crate) view: ash::vk::ImageView,
+    /// where the screen's pixels lie in the image as texture coords, the corner and the size,
+    /// then the corners inset by half a texel, filtering stays inside those
+    pub(crate) area: [f32; 4],
+    pub(crate) bounds: [f32; 4],
+}
 
 /// how the GPU reaches guest memory.
 pub trait GpuMemory {
@@ -47,6 +66,18 @@ pub trait GpuMemory {
     /// expect. GX commands and registers all carry physical addresses.
     fn translate(&self, paddr: u32) -> u32 {
         paddr
+    }
+
+    fn guard(&mut self, _addr: u32, _len: u32) {}
+
+    fn guard_writes(&mut self, _addr: u32, _len: u32) {}
+
+    fn watch(&mut self, _addr: u32, _len: u32) -> Option<u64> {
+        None
+    }
+
+    fn unchanged(&mut self, _addr: u32, _len: u32, _watch: u64) -> bool {
+        false
     }
 }
 
@@ -1024,7 +1055,7 @@ impl Gpu {
     /// one, the screens are shown straight from the images drawn.
     #[cfg(feature = "gles")]
     pub fn enable_hardware_renderer(&mut self, scale: f32) -> Result<String, String> {
-        let mut hardware = raster::gles::Gles::new()?;
+        let mut hardware = raster::HostRenderer::new()?;
         let scale = hardware.set_scale(scale);
         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
         let name = format!("{} at {scale}x{shaded}", hardware.name());
@@ -1267,7 +1298,13 @@ impl Gpu {
             return true;
         }
         #[cfg(feature = "gles")]
-        let hardware = self.resources.hardware.is_some();
+        #[allow(unused_mut)]
+        let mut hardware = self.resources.hardware.is_some();
+        // the Vulkan renderer draws no twins
+        #[cfg(feature = "vulkan")]
+        {
+            hardware &= !self.resources.hardware.as_ref().is_some_and(|h| h.is_vulkan());
+        }
         #[cfg(not(feature = "gles"))]
         let hardware = false;
         if !hardware || self.twins.off || !self.immediate.vertices.is_empty() {

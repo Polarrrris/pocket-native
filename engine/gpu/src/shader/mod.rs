@@ -4,6 +4,8 @@ pub mod isa;
 mod batch;
 #[cfg(feature = "gles")]
 pub(crate) mod glsl;
+#[cfg(feature = "vulkan")]
+pub(crate) mod glsl_vk;
 
 use std::collections::HashMap;
 use std::sync::Arc;

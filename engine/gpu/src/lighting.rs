@@ -41,7 +41,7 @@ const REFLECT_GREEN: usize = 5;
 const REFLECT_RED: usize = 6;
 const SPOTLIGHT: usize = 8;
 const DISTANCE: usize = 16;
-const TABLES: usize = 24;
+pub(crate) const TABLES: usize = 24;
 
 /// the lookup tables, each entry decoded as it arrives into its value and
 /// the step to the next entry, which interpolates between them.
@@ -52,15 +52,23 @@ pub struct Tables {
     /// knows it is stale. titles send the same tables over and over.
     generation: u64,
     changed: [u64; TABLES],
+    /// which tables these are, for the Vulkan renderer's copies.
+    id: u64,
 }
 
 impl Default for Tables {
     fn default() -> Self {
-        Tables { entries: Box::new([[[0.0; 2]; 256]; TABLES]), raw: Box::new([[0; 256]; TABLES]), generation: 0, changed: [0; TABLES] }
+        Tables { entries: Box::new([[[0.0; 2]; 256]; TABLES]), raw: Box::new([[0; 256]; TABLES]), generation: 0, changed: [0; TABLES], id: { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } }
     }
 }
 
 impl Tables {
+    /// which tables these are
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// takes a write to the table data registers, into the table and entry
     /// the index register names, which then moves on to the next entry.
     pub fn write(&mut self, registers: &mut [u32], values: &[u32]) {
@@ -236,6 +244,28 @@ pub struct Lighting {
 }
 
 impl Lighting {
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn tables_read(&self) -> u32 {
+        let lookups = [
+            (self.distribution0, DISTRIBUTION0),
+            (self.distribution1, DISTRIBUTION1),
+            (self.fresnel, FRESNEL),
+            (self.reflect[0], REFLECT_RED),
+            (self.reflect[1], REFLECT_GREEN),
+            (self.reflect[2], REFLECT_BLUE),
+        ];
+        let mut read = lookups.iter().filter(|(lookup, _)| lookup.is_some()).fold(0, |read, &(_, table)| read | 1 << table);
+        for light in &self.lights {
+            if light.spotlight {
+                read |= 1 << (SPOTLIGHT + light.number);
+            }
+            if light.distance.is_some() {
+                read |= 1 << (DISTANCE + light.number);
+            }
+        }
+        read
+    }
+
     /// the lighting set up in the registers, or None when it is off.
     pub fn read(registers: &[u32]) -> Option<Lighting> {
         if registers[REG_ENABLE] & 1 == 0 || registers[REG_DISABLE] & 1 != 0 {

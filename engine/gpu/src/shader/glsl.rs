@@ -76,7 +76,7 @@ pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; S
 
 /// a vertex shader in GLSL to SPIR-V, or why not, which tells the tests the
 /// translation is valid GLSL.
-#[cfg(test)]
+#[cfg(any(test, feature = "vulkan"))]
 /// naga can panic on some inputs, so a panic is an error too, and the caller
 /// keeps the interpreter to fall back on.
 pub(crate) fn compile(source: &str) -> Result<Vec<u32>, String> {

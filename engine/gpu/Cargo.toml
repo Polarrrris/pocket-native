@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = []
 gles = ["dep:glow", "dep:glutin_egl_sys", "dep:libloading"]
+vulkan = ["gles", "dep:ash", "dep:naga"]
 
 [dependencies]
 zakuro-common.workspace = true
@@ -23,6 +24,8 @@ png = "0.18.1"
 serde_json = "1"
 cityhasher = "0.1"
 
+ash = { version = "0.38", optional = true, default-features = false, features = ["loaded", "std"] }
+naga = { version = "30.0.1", optional = true, features = ["glsl-in", "wgsl-in", "spv-out"] }
 glow = { version = "0.16", optional = true }
 glutin_egl_sys = { version = "0.7", optional = true }
 libloading = { version = "0.8", optional = true }
