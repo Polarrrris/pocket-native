@@ -218,6 +218,7 @@ impl Device for Alsa {
             if written < 0 {
                 // SAFETY: as above
                 let recovered = unsafe { (self.recover)(self.pcm, written as i32, 1) };
+                log::info!("sound: the device ran dry or failed ({written}), recovered {recovered}");
                 if recovered < 0 {
                     if !self.broken {
                         log::warn!("the sound device failed ({written}) and did not recover ({recovered}), sound stops");

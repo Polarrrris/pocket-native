@@ -184,7 +184,19 @@ pub fn write_final(memory: &mut Memory, layout: Layout, write: u32, frame: &Fram
 }
 
 fn downmix(frame: &mut Frame, mix: &QuadFrame, volume: f32, output: Output) {
-    let clamp = |value: f32| (value as i32).clamp(-32768, 32767);
+    // headroom against loud passages: 0.5 is about -6 dB
+    const HEADROOM: f32 = 0.5;
+    static CLIPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let volume = volume * HEADROOM;
+    let clamp = |value: f32| {
+        if value.abs() > 32767.0 {
+            let n = CLIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 200 == 0 {
+                log::info!("dsp: {} samples clipped so far, even with headroom", n + 1);
+            }
+        }
+        (value as i32).clamp(-32768, 32767)
+    };
     for (out, sample) in frame.iter_mut().zip(mix) {
         let [a, b, c, d] = sample.map(|s| s as f32 * volume);
         let (left, right) = match output {
