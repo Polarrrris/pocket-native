@@ -2536,8 +2536,11 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     // one the GPU still holds it copies there
     let mut drawn: [Option<DrawnTexture>; 3] = [None; 3];
     // the GPU samples textures packed, the software path decodes them
-    #[cfg(feature = "gles")]
+    #[cfg(all(feature = "gles", not(feature = "vulkan")))]
     let packs = resources.hardware.is_some();
+    // the Vulkan renderer only reads decoded texels
+    #[cfg(feature = "vulkan")]
+    let packs = resources.hardware.as_ref().is_some_and(|hardware| !hardware.is_vulkan());
     #[cfg(not(feature = "gles"))]
     let packs = false;
     #[cfg(feature = "gles")]
