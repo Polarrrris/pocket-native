@@ -16,6 +16,10 @@ pub(crate) mod gles;
 #[allow(dead_code)]
 pub(crate) mod vulkan;
 #[cfg(feature = "vulkan")]
+mod vkes;
+#[cfg(feature = "vulkan")]
+mod vkgl;
+#[cfg(feature = "vulkan")]
 mod vk2;
 #[cfg(feature = "vulkan")]
 mod backend;

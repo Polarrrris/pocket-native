@@ -6845,7 +6845,10 @@ pub(crate) fn render_device(
         .dynamic_rendering(true)
         .synchronization2(true)
         .pipeline_creation_cache_control(true);
+    // every Vulkan 1.2 device resets queries from the CPU
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default().host_query_reset(true);
     let mut info = vk::DeviceCreateInfo::default()
+        .push_next(&mut features12)
         .queue_create_infos(&queues)
         .enabled_extension_names(&extensions)
         .enabled_features(&features)

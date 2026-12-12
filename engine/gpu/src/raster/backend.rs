@@ -4,7 +4,7 @@
 
 use super::host::{Draw, Fetched, FetchedArray, Geometry, Input, Transfer};
 use super::vk2::renderer as vk2;
-use super::{gles, vulkan, DrawnTexture};
+use super::{gles, vkes, vulkan, DrawnTexture};
 use crate::format::ColorFormat;
 use crate::shader::glsl::SEMANTICS;
 use crate::shader::INPUT_REGISTERS;
@@ -51,6 +51,28 @@ pub(crate) enum Backend {
     Vulkan(Box<Vk>),
     /// the Vulkan renderer being rewritten after the GLES one, ZAKURO_VK2=1
     Vk2(Box<Vk2>),
+    /// the GLES renderer itself on Vulkan, ZAKURO_VKES=1
+    Vkes(Box<Vkes>),
+}
+
+pub(crate) struct Vkes {
+    renderer: vkes::Gles,
+    /// shows the screens, from the pictures read back
+    panel: gles::Gles,
+    name: String,
+    since: std::time::Instant,
+}
+
+impl Vkes {
+    fn report(&mut self) {
+        let seconds = self.since.elapsed().as_secs_f32();
+        if seconds < 5.0 {
+            return;
+        }
+        self.since = std::time::Instant::now();
+        let (passes, skipped, [built, millis], waited) = self.renderer.counted();
+        log::info!("vkes in {seconds:.1} s: {passes} render passes, {skipped} draws left out for a pipeline, {built} pipelines built in {millis} ms, {:.2} s waiting for the GPU", waited.as_secs_f32());
+    }
 }
 
 pub(crate) struct Vk2 {
@@ -199,6 +221,10 @@ macro_rules! both {
                 let $hardware = &mut vk.renderer;
                 $call
             }
+            Backend::Vkes(vk) => {
+                let $hardware = &mut vk.renderer;
+                $call
+            }
         }
     };
 }
@@ -220,6 +246,15 @@ fn vulkan() -> Result<Box<Vk>, String> {
 
 impl Backend {
     pub(crate) fn new() -> Result<Backend, String> {
+        if std::env::var_os("ZAKURO_VKES").is_some_and(|value| value != "0") {
+            match vkes::Gles::new().and_then(|renderer| Ok((renderer, gles::Gles::panel_only()?))) {
+                Ok((renderer, panel)) => {
+                    let name = format!("the GLES renderer on {}", renderer.name());
+                    return Ok(Backend::Vkes(Box::new(Vkes { renderer, panel, name, since: std::time::Instant::now() })));
+                }
+                Err(error) => log::error!("no GLES renderer on Vulkan, {error}"),
+            }
+        }
         if std::env::var_os("ZAKURO_VK2").is_some_and(|value| value != "0") {
             match rewritten() {
                 Ok(vk) => return Ok(Backend::Vk2(vk)),
@@ -244,6 +279,7 @@ impl Backend {
             Backend::Gles(hardware) => hardware.name(),
             Backend::Vulkan(vk) => &vk.name,
             Backend::Vk2(vk) => &vk.name,
+            Backend::Vkes(vk) => &vk.name,
         }
     }
 
@@ -252,6 +288,7 @@ impl Backend {
             Backend::Gles(hardware) => hardware.shades(),
             // the draws it fetched arrays for
             Backend::Vulkan(_) | Backend::Vk2(_) => true,
+            Backend::Vkes(vk) => vk.renderer.shades(),
         }
     }
 
@@ -259,6 +296,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.fetches(),
             Backend::Vulkan(_) | Backend::Vk2(_) => true,
+            Backend::Vkes(vk) => vk.renderer.fetches(),
         }
     }
 
@@ -272,6 +310,7 @@ impl Backend {
             Backend::Gles(hardware) => hardware.scale(),
             Backend::Vulkan(vk) => vk.hardware.scale(),
             Backend::Vk2(_) => 1,
+            Backend::Vkes(vk) => vk.renderer.scale(),
         }
     }
 
@@ -280,6 +319,7 @@ impl Backend {
             Backend::Gles(hardware) => hardware.set_scale(scale),
             Backend::Vulkan(vk) => vk.hardware.set_scale(scale.round().max(1.0) as u32) as f32,
             Backend::Vk2(_) => 1.0,
+            Backend::Vkes(vk) => vk.renderer.set_scale(scale),
         }
     }
 
@@ -288,12 +328,14 @@ impl Backend {
             Backend::Gles(hardware) => hardware.holds(texture),
             Backend::Vulkan(vk) => vk.hardware.holds(texture),
             Backend::Vk2(vk) => vk.renderer.holds(texture),
+            Backend::Vkes(vk) => vk.renderer.holds(texture),
         }
     }
 
     pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_line: (u32, u32), output_line: (u32, u32)) -> Result<bool, String> {
         match self {
             Backend::Gles(hardware) => hardware.texture_copy(memory, input, output, size, input_line, output_line),
+            Backend::Vkes(vk) => vk.renderer.texture_copy(memory, input, output, size, input_line, output_line),
             Backend::Vulkan(vk) => { vk.hardware.why = "texture copy"; &mut vk.hardware }.texture_copy(memory, &vulkan::TileCopy { input, output, size, input_line, output_line }),
             Backend::Vk2(vk) => {
                 vk.renderer.why = "texture copy";
@@ -313,6 +355,7 @@ impl Backend {
         });
         match self {
             Backend::Gles(hardware) => hardware.display_transfer(memory, t),
+            Backend::Vkes(vk) => vk.renderer.display_transfer(memory, t),
             Backend::Vulkan(vk) => { vk.hardware.why = "display transfer"; &mut vk.hardware }.display_transfer(
                 memory,
                 &vulkan::Transfer {
@@ -362,6 +405,7 @@ impl Backend {
         let vk = match self {
             Backend::Gles(hardware) => return hardware.draw(memory, draw),
             Backend::Vk2(vk) => return vk.renderer.draw(memory, draw),
+            Backend::Vkes(vk) => return vk.renderer.draw(memory, draw),
             Backend::Vulkan(vk) => vk,
         };
         let vk = &mut **vk;
@@ -423,12 +467,14 @@ impl Backend {
             Backend::Gles(hardware) => hardware.fill_only(addr, len, pattern),
             Backend::Vulkan(_) => Ok(false),
             Backend::Vk2(vk) => vk.renderer.fill_only(addr, len, pattern),
+            Backend::Vkes(vk) => vk.renderer.fill_only(addr, len, pattern),
         }
     }
 
     pub(crate) fn prepare_read<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, texture: Option<&DrawnTexture>) -> Result<(), String> {
         match self {
             Backend::Gles(hardware) => hardware.prepare_read(memory, addr, len, texture),
+            Backend::Vkes(vk) => vk.renderer.prepare_read(memory, addr, len, texture),
             Backend::Vulkan(vk) => { vk.hardware.why = "texture read"; &mut vk.hardware }.prepare_read(memory, addr, len),
             Backend::Vk2(vk) => {
                 vk.renderer.why = "read by the CPU";
@@ -444,6 +490,7 @@ impl Backend {
     pub(crate) fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
         match self {
             Backend::Gles(hardware) => hardware.before_overwrite(memory, addr, len),
+            Backend::Vkes(vk) => vk.renderer.before_overwrite(memory, addr, len),
             Backend::Vulkan(vk) => { vk.hardware.why = "before overwrite"; &mut vk.hardware }.sync(memory, addr, len),
             Backend::Vk2(vk) => {
                 vk.renderer.why = "before overwrite";
@@ -464,6 +511,7 @@ impl Backend {
     pub(crate) fn can_mirror(&self, first: [(u32, u32); 2], other: [(u32, u32); 2]) -> bool {
         match self {
             Backend::Gles(hardware) => hardware.can_mirror(first, other),
+            Backend::Vkes(vk) => vk.renderer.can_mirror(first, other),
             Backend::Vulkan(_) | Backend::Vk2(_) => false,
         }
     }
@@ -471,13 +519,16 @@ impl Backend {
     pub(crate) fn mirror(&mut self, first: [(u32, u32); 2], other: [(u32, u32); 2]) -> Result<(), String> {
         match self {
             Backend::Gles(hardware) => hardware.mirror(first, other),
+            Backend::Vkes(vk) => vk.renderer.mirror(first, other),
             Backend::Vulkan(_) | Backend::Vk2(_) => Ok(()),
         }
     }
 
     pub(crate) fn flush_draws(&self) {
-        if let Backend::Gles(hardware) = self {
-            hardware.flush_draws();
+        match self {
+            Backend::Gles(hardware) => hardware.flush_draws(),
+            Backend::Vkes(vk) => vk.renderer.flush_draws(),
+            Backend::Vulkan(_) | Backend::Vk2(_) => {}
         }
     }
 
@@ -501,6 +552,23 @@ impl Backend {
                 if let Err(error) = vk.renderer.submit() {
                     log::error!("could not hand the frame to the GPU, {error}");
                 }
+                return vk.panel.present(shown, cursor, overlays, smooth, false, frames);
+            }
+            Backend::Vkes(vk) => {
+                for item in shown.iter_mut() {
+                    let Some((image, _)) = item else { continue };
+                    let PanelImage::Gpu(now) = *image else { continue };
+                    match vk.renderer.picture(now) {
+                        Ok(Some((pixels, scale))) => *image = PanelImage::Pixels(Arc::unwrap_or_clone(pixels), now.rows.1 * scale, now.columns * scale),
+                        Ok(None) => *item = None,
+                        Err(error) => {
+                            log::error!("the GPU could not show a screen, {error}");
+                            *item = None;
+                        }
+                    }
+                }
+                vk.renderer.frame();
+                vk.report();
                 return vk.panel.present(shown, cursor, overlays, smooth, false, frames);
             }
             Backend::Vulkan(vk) => vk,
@@ -535,6 +603,10 @@ impl Backend {
             Backend::Gles(hardware) => hardware.stop(),
             Backend::Vulkan(vk) => vk.panel.stop(),
             Backend::Vk2(vk) => vk.panel.stop(),
+            Backend::Vkes(vk) => {
+                vk.renderer.stop();
+                vk.panel.stop();
+            }
         }
     }
 }
