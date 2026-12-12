@@ -49,16 +49,16 @@ use hasher::{QuickMap, QuickSet};
 
 mod hasher;
 
-const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/shade.vert.spv");
-const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster.vert.spv");
-const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/raster.frag.spv");
+const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/vk/shade.vert.spv");
+const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster.vert.spv");
+const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster.frag.spv");
 /// raster.frag built w/ WRITES_DEPTH, for the draws whose depth the rasterizer can't work out
-const FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/raster_depth.frag.spv");
-const TRANSFER_SPIRV: &[u8] = include_bytes!("../../shaders/transfer.comp.spv");
-const DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/depth.comp.spv");
-const UPRIGHT_SPIRV: &[u8] = include_bytes!("../../shaders/upright.comp.spv");
+const FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster_depth.frag.spv");
+const TRANSFER_SPIRV: &[u8] = include_bytes!("../../shaders/vk/transfer.comp.spv");
+const DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/vk/depth.comp.spv");
+const UPRIGHT_SPIRV: &[u8] = include_bytes!("../../shaders/vk/upright.comp.spv");
 /// upright.comp built w/ TO_IMAGE, for a presenter sharing the device
-const UPRIGHT_IMAGE_SPIRV: &[u8] = include_bytes!("../../shaders/upright_image.comp.spv");
+const UPRIGHT_IMAGE_SPIRV: &[u8] = include_bytes!("../../shaders/vk/upright_image.comp.spv");
 
 const COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const DEPTH_FORMAT: vk::Format = vk::Format::D24_UNORM_S8_UINT;
