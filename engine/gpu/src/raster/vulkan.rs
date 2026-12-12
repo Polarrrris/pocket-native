@@ -482,6 +482,10 @@ struct Surface {
     /// when drawing scaled, an image at the console's res the surface goes thru on its way to and from guest
     /// memory, plus a copy of the scaled image for showing it
     native: Option<Image>,
+    /// how many times smaller than the guest's buffer the image is each way,
+    /// 1 unless ZAKURO_HALF_TOP, then 2 for the 512x1024 targets a title
+    /// supersamples into, with the full size image in native
+    shrink: u32,
     screen: Option<Capture>,
     /// the picture screen would copy out, kept on the GPU instead when the presenter shares the device
     upright: Option<Upright>,
@@ -1670,6 +1674,10 @@ pub struct Hardware {
     /// so there a depth buffer gets scaled on the CPU on its way to and from memory (that's rare),
     /// and it has no image at the console's res
     depth_blits: bool,
+    /// ZAKURO_HALF_TOP, the supersampled targets drawn at half size
+    halve: bool,
+    /// transfers and copies left to the CPU because of a half size surface
+    pub(super) half_sent_back: u32,
     timing: Option<Timing>,
     barriers: u64,
     /// was anything that writes memory recorded since the last barrier, w/o that another one adds nothing
@@ -1904,6 +1912,8 @@ impl Hardware {
                 depth_format,
                 blits,
                 depth_blits,
+                halve: std::env::var_os("ZAKURO_HALF_TOP").is_some(),
+                half_sent_back: 0,
                 // the queue has to count time for timestamps to mean anything
                 timing: (std::env::var_os("ZAKURO_GPU_TIMES").is_some() && timestamps).then(|| Timing {
                         period: properties.limits.timestamp_period as f64,
@@ -2425,7 +2435,7 @@ impl Hardware {
     /// records clearing rows of a surface's image or its twin's
     fn clear_rows_of(&mut self, index: usize, view: vk::ImageView, rows: (u32, u32), pixel: &[u8]) {
         let surface = &self.surfaces[index];
-        let (width, height, kind) = (surface.width, surface.height, surface.kind);
+        let (width, height, kind, shrink) = (surface.width, surface.height, surface.kind, surface.shrink);
         let scale = self.scale;
         self.renderings += 1;
         let attachment = [vk::RenderingAttachmentInfo::default()
@@ -2433,7 +2443,7 @@ impl Hardware {
             .image_layout(vk::ImageLayout::GENERAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE)];
-        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: width * scale, height: height * scale } };
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: width * scale / shrink, height: height * scale / shrink } };
         let info = vk::RenderingInfo::default().render_area(area).layer_count(1);
         let (info, clear) = match kind {
             Kind::Color(format) => {
@@ -2460,8 +2470,11 @@ impl Hardware {
         // rows of memory run down from the window's top, which is the image's last row
         let rect = [vk::ClearRect::default()
             .rect(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: ((height - rows.1) * scale) as i32 },
-                extent: vk::Extent2D { width: width * scale, height: (rows.1 - rows.0) * scale },
+                offset: vk::Offset2D { x: 0, y: ((height - rows.1) * scale / shrink) as i32 },
+                extent: vk::Extent2D {
+                    width: width * scale / shrink,
+                    height: ((height - rows.0) * scale).div_ceil(shrink) - (height - rows.1) * scale / shrink,
+                },
             })
             .layer_count(1)];
         // safe bc we're recording, outside rendering, on an image in the general layout made to be rendered into, the rectangle inside it
@@ -2542,28 +2555,46 @@ impl Hardware {
         // a run of tiles lying in one row of both
         let segment = across.min(other_across);
         let mut regions = Vec::new();
+        let mut blits = Vec::new();
+        let (k, other_k) = (s.shrink as i64, o.shrink as i64);
         let mut at = start;
         while at < end {
             let from = at + offset;
             // rows of memory run down, the image's run up
-            let place = |tile: i64, across: i64, height: i64| vk::Offset3D {
-                x: (tile % across * 8 * scale) as i32,
-                y: ((height - tile / across * 8 - 8) * scale) as i32,
+            let place = |tile: i64, across: i64, height: i64, k: i64| vk::Offset3D {
+                x: (tile % across * 8 * scale / k) as i32,
+                y: ((height - tile / across * 8 - 8) * scale / k) as i32,
                 z: 0,
             };
+            if k != other_k {
+                let corners = |at: vk::Offset3D, k: i64| [at, vk::Offset3D { x: at.x + (segment * 8 * scale / k) as i32, y: at.y + (8 * scale / k) as i32, z: 1 }];
+                blits.push(
+                    vk::ImageBlit::default()
+                        .src_subresource(layers)
+                        .src_offsets(corners(place(from, other_across, other_height, other_k), other_k))
+                        .dst_subresource(layers)
+                        .dst_offsets(corners(place(at, across, height, k), k)),
+                );
+                at += segment;
+                continue;
+            }
             regions.push(
                 vk::ImageCopy::default()
                     .src_subresource(layers)
-                    .src_offset(place(from, other_across, other_height))
+                    .src_offset(place(from, other_across, other_height, other_k))
                     .dst_subresource(layers)
-                    .dst_offset(place(at, across, height))
-                    .extent(vk::Extent3D { width: (segment * 8 * scale) as u32, height: (8 * scale) as u32, depth: 1 }),
+                    .dst_offset(place(at, across, height, k))
+                    .extent(vk::Extent3D { width: (segment * 8 * scale / k) as u32, height: (8 * scale / k) as u32, depth: 1 }),
             );
             at += segment;
         }
         // safe bc we're recording outside rendering, every region lies inside both images, which are in the general layout
         unsafe {
-            self.device.cmd_copy_image(self.commands, o.image.image, vk::ImageLayout::GENERAL, s.image.image, vk::ImageLayout::GENERAL, &regions);
+            if blits.is_empty() {
+                self.device.cmd_copy_image(self.commands, o.image.image, vk::ImageLayout::GENERAL, s.image.image, vk::ImageLayout::GENERAL, &regions);
+            } else {
+                self.device.cmd_blit_image(self.commands, o.image.image, vk::ImageLayout::GENERAL, s.image.image, vk::ImageLayout::GENERAL, &blits, vk::Filter::NEAREST);
+            }
         }
         let fresh = o.fresh;
         self.unfenced = true;
@@ -2592,8 +2623,15 @@ impl Hardware {
             Some(index) => index,
             None => {
                 let (format, usage, aspect) = surface_image(kind, self.depth_format);
-                let image = self.image(width * self.scale, height * self.scale, format, usage, aspect)?;
+                // both of a color and depth pair have the size, so both go half or neither
+                let shrink = if self.halve && self.depth_blits && self.scale == 1 && tiled && (width, height) == (512, 1024) { 2 } else { 1 };
+                if shrink > 1 {
+                    log::info!("vulkan draws the {width}x{height} buffer at {addr:08X} at half size");
+                }
+                let image = self.image(width * self.scale / shrink, height * self.scale / shrink, format, usage, aspect)?;
                 let native = match self.scale {
+                    // read by the shaders too, when the image is the smaller one
+                    1 if shrink > 1 => Some(self.image(width, height, format, usage, aspect)?),
                     1 => None,
                     // scaled on the CPU on its way to and from memory
                     _ if matches!(kind, Kind::Depth(_)) && !self.depth_blits => None,
@@ -2622,6 +2660,7 @@ impl Hardware {
                     stale: None,
                     capture: None,
                     native,
+                    shrink,
                     screen: None,
                     upright: None,
                     generation: 0,
@@ -2896,7 +2935,7 @@ impl Hardware {
                 }
             }
         }
-        if self.scale > 1 {
+        if self.scale > 1 || self.surfaces[index].shrink > 1 {
             self.barrier();
             self.blit(index, true);
         }
@@ -2920,7 +2959,7 @@ impl Hardware {
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
         let corner = |width: u32, height: u32| [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
         let small = corner(s.width, s.height);
-        let big = corner(s.width * self.scale, s.height * self.scale);
+        let big = corner(s.width * self.scale / s.shrink, s.height * self.scale / s.shrink);
         let (from, to, from_corner, to_corner) =
             if up { (native.image, s.image.image, small, big) } else { (s.image.image, native.image, big, small) };
         let region = [vk::ImageBlit::default()
@@ -4251,16 +4290,23 @@ impl Hardware {
             depth,
             pipeline,
             viewport: vk::Viewport {
-                x: x * scale as f32,
-                y: y * scale as f32,
-                width: viewport_width * scale as f32,
-                height: viewport_height * scale as f32,
+                x: x * scale as f32 / self.surfaces[color].shrink as f32,
+                y: y * scale as f32 / self.surfaces[color].shrink as f32,
+                width: viewport_width * scale as f32 / self.surfaces[color].shrink as f32,
+                height: viewport_height * scale as f32 / self.surfaces[color].shrink as f32,
                 min_depth: depth_range.0,
                 max_depth: depth_range.1,
             },
             scissor: vk::Rect2D {
-                offset: vk::Offset2D { x: left * scale as i32, y: bottom * scale as i32 },
-                extent: vk::Extent2D { width: (right - left) as u32 * scale, height: (top - bottom) as u32 * scale },
+                offset: vk::Offset2D { x: left * scale as i32 / self.surfaces[color].shrink as i32, y: bottom * scale as i32 / self.surfaces[color].shrink as i32 },
+                extent: {
+                    let k = self.surfaces[color].shrink as i32;
+                    let n = scale as i32;
+                    vk::Extent2D {
+                        width: ((right * n + k - 1) / k - left * n / k).max(0) as u32,
+                        height: ((top * n + k - 1) / k - bottom * n / k).max(0) as u32,
+                    }
+                },
             },
             cull,
             // w/ the test off the PICA still writes depth, Vulkan only does that while testing
@@ -4457,7 +4503,7 @@ impl Hardware {
         let surface = &self.surfaces[color];
         let area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width: surface.width * self.scale, height: surface.height * self.scale },
+            extent: vk::Extent2D { width: surface.width * self.scale / surface.shrink, height: surface.height * self.scale / surface.shrink },
         };
         let attachment = |view: vk::ImageView| {
             vk::RenderingAttachmentInfo::default()
@@ -4572,6 +4618,17 @@ impl Hardware {
         else {
             return Ok(false);
         };
+        // a half size source has done half of the transfer's scaling down, what
+        // the rest can't express goes to the CPU
+        let k = self
+            .surfaces
+            .iter()
+            .find(|s| s.addr == addr && s.kind == input_kind && s.tiled == tiled && (s.width, s.height) == input_size)
+            .map_or(1, |s| s.shrink);
+        if k > 1 && !(t.scale.0 % k == 0 && t.scale.1 % k == 0 && row % k == 0 && rows % k == 0) {
+            self.half_sent_back += 1;
+            return Ok(false);
+        }
         // rows read where the output goes, the CPU does in order
         // the rest of the input's buffer can be under the output,
         // Monster Hunter 3 Ultimate puts the bottom screen right b4 the rows it reads,
@@ -4597,6 +4654,11 @@ impl Hardware {
         let n = self.scale as i32;
         // a tiled output made smaller is a texture to be blurred (Ultra Moon's bloom), its texels come out as the console's,
         // drawn scaled the bloom would keep all the detail and show copies of what glows instead of a glow
+        if self.surfaces[target].shrink > 1 {
+            self.half_sent_back += 1;
+            return Ok(false);
+        }
+        let k = self.surfaces[source].shrink;
         let footprint = match self.scale > 1 && t.output_tiled && (t.scale.0 > 1 || t.scale.1 > 1) {
             true => n,
             false => 0,
@@ -4605,15 +4667,15 @@ impl Hardware {
             t.copy.0 as i32 * n,
             t.copy.1 as i32 * n,
             // a flip turns the rows read over, not the whole input
-            rows as i32 * n,
+            (rows / k) as i32 * n,
             t.output_height as i32 * n,
-            t.scale.0 as i32,
-            t.scale.1 as i32,
+            (t.scale.0 / k) as i32,
+            (t.scale.1 / k) as i32,
             t.flip as i32,
             format_index(t.input_format),
             format_index(t.output_format),
-            row as i32 * n,
-            input_size.1 as i32 * n,
+            (row / k) as i32 * n,
+            (input_size.1 / k) as i32 * n,
             footprint,
         ];
         // and in between, from the input's twin into the output's, which holds what the output did b4
@@ -4689,6 +4751,10 @@ impl Hardware {
         else {
             return Ok(false);
         };
+        if self.surfaces[found].shrink > 1 {
+            self.half_sent_back += 1;
+            return Ok(false);
+        }
         // rows memory has already are the CPU's
         if !newest(&self.surfaces[found], (y, y + rows)).0 {
             return Ok(false);
@@ -4713,6 +4779,10 @@ impl Hardware {
                 break (source, target);
             }
         };
+        if self.surfaces[source].shrink > 1 || self.surfaces[target].shrink > 1 {
+            self.half_sent_back += 1;
+            return Ok(false);
+        }
         // and in between, from the input's twin into the output's, which holds what the output did b4
         let twinned = self.twins && (self.surfaces[source].twinned || self.surfaces[target].twinned);
         let twinned = twinned
@@ -4942,6 +5012,12 @@ impl Hardware {
                 )
             };
         }
+        if self.surfaces[source].shrink > 1 {
+            self.end_rendering();
+            self.barrier();
+            self.blit(source, false);
+            self.barrier();
+        }
         if let Kind::Depth(bytes) = self.surfaces[source].kind {
             self.copy_depth(source, row, bytes, view, texture, twin)?;
         } else {
@@ -4952,7 +5028,10 @@ impl Hardware {
             let (width, height) = ((texture.width * n) as i32, (rows * n) as i32);
             let (row, source_height) = ((row * n) as i32, (self.surfaces[source].height * n) as i32);
             let constants = [width, height, height, height, 1, 1, 1, format, format, row, source_height, 0];
-            let from = self.surface_view(source, twin);
+            let from = match &self.surfaces[source] {
+                Surface { shrink: 2.., native: Some(full), .. } => full.view,
+                _ => self.surface_view(source, twin),
+            };
             self.dispatch_transfer((from, view), constants, (texture.width * n, rows * n))?;
         }
         self.uploads = true;
@@ -5028,8 +5107,9 @@ impl Hardware {
         // then a barrier b4 the shader reads it
         unsafe {
             let surface = &self.surfaces[source];
-            let image = match &surface.twin {
-                Some(image) if twin && surface.twinned => image.image,
+            let image = match (&surface.twin, &surface.native) {
+                (Some(image), _) if twin && surface.twinned => image.image,
+                (_, Some(full)) if surface.shrink > 1 => full.image,
                 _ => surface.image.image,
             };
             self.unfenced = true;
@@ -5057,7 +5137,7 @@ impl Hardware {
         }
         self.end_rendering();
         self.barrier();
-        if self.scale > 1 {
+        if self.scale > 1 || self.surfaces[index].shrink > 1 {
             self.blit(index, false);
             self.barrier();
         }
@@ -5771,7 +5851,7 @@ impl Hardware {
 
         let mut offsets = Vec::with_capacity(dirty.len());
         self.barrier();
-        if self.scale > 1 {
+        if self.scale > 1 || dirty.iter().any(|&i| self.surfaces[i].shrink > 1) {
             for &i in &dirty {
                 self.blit(i, false);
             }
@@ -6371,6 +6451,7 @@ mod tests {
                 stale: None,
                 capture: None,
                 native: None,
+                shrink: 1,
                 screen: None,
                 upright: None,
                 generation: 0,

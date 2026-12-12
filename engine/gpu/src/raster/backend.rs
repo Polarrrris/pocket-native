@@ -97,6 +97,10 @@ impl Counts {
         let each: Vec<String> = waited.iter().map(|(why, took, times)| format!("{why} {:.0}% x{times}", took.as_secs_f64() / seconds * 100.0)).collect();
         log::info!("vulkan waits for the GPU: {:.0}% of the time: {}", total / seconds * 100.0, each.join(", "));
         log::info!("vulkan copied tiles between buffers {} times", std::mem::take(&mut hardware.adopted));
+        let half = std::mem::take(&mut hardware.half_sent_back);
+        if half > 0 {
+            log::info!("vulkan left {half} transfers or copies to the CPU over half size buffers");
+        }
         let mut noted = std::mem::take(&mut hardware.noted);
         noted.sort_by_key(|&(_, times)| std::cmp::Reverse(times));
         for (note, times) in noted.iter().take(6) {
