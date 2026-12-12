@@ -85,6 +85,21 @@ void main() {
         imageStore(target, ivec2(at.x, transfer.output_height - 1 - at.y), round(mix(top, bottom, f.y)) / 255.0);
         return;
     }
+    // one pixel read for each written, nothing to average, which spares a loop and an integer division
+    // (the GPU has no divider), and between RGBA8 and RGB8 nothing to quantize either
+    if (transfer.scale == ivec2(1)) {
+        int y = transfer.flip != 0 ? transfer.input_height - 1 - at.y : at.y;
+        vec4 texel = imageLoad(source, ivec2(at.x, transfer.source_height - 1 - (transfer.source_row + y)));
+        if (transfer.input_format <= 1 && transfer.output_format <= 1) {
+            if (transfer.input_format == 1 || transfer.output_format == 1) {
+                texel.a = 1.0;
+            }
+        } else {
+            texel = vec4(quantize(quantize(uvec4(round(texel * 255.0)), transfer.input_format), transfer.output_format)) / 255.0;
+        }
+        imageStore(target, ivec2(at.x, transfer.output_height - 1 - at.y), texel);
+        return;
+    }
     uvec4 sum = uvec4(0u);
     for (int dy = 0; dy < transfer.scale.y; dy++) {
         for (int dx = 0; dx < transfer.scale.x; dx++) {
