@@ -10,6 +10,7 @@ use crate::format::{morton_offset, ColorFormat};
 use crate::raster::gles::{crop, format_index, pixel_offset, same, store_rows, Gles};
 use crate::raster::host::{Draw, Geometry, Transfer};
 use crate::raster::{BoundTexture, DrawnTexture, Wrap};
+use crate::texture::Packing;
 use crate::{GpuMemory, Picture, ScreenRef};
 use ash::vk;
 use std::collections::HashMap;
@@ -94,9 +95,16 @@ impl Surface {
 
 struct Cached {
     texture: TextureId,
-    /// held so no other texels take their address
-    texels: Arc<[[u8; 4]]>,
+    /// ETC1A4's alpha, a texture apart
+    alpha: Option<TextureId>,
+    held: Held,
     used: u64,
+}
+
+/// what a texture was uploaded from, held so nothing else takes its address.
+enum Held {
+    Texels(Arc<[[u8; 4]]>),
+    Packed(Arc<[u8]>),
 }
 
 /// a screen's picture on its way to the host.
@@ -167,6 +175,16 @@ pub(crate) struct Renderer {
 impl Renderer {
     pub(crate) fn new(shared: Arc<SharedDevice>) -> Result<Renderer, String> {
         let logic_ops = shared.logic_ops;
+        // textures the decoding cache leaves compressed: ETC1's two, and no
+        // other packed format
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            // SAFETY: the physical device is the instance's
+            let etc2 = unsafe { shared.instance.get_physical_device_features(shared.physical) }.texture_compression_etc2 == vk::TRUE;
+            crate::raster::SAMPLES_ETC1.store(etc2, Relaxed);
+            crate::raster::SAMPLES_ETC1A4.store(etc2, Relaxed);
+            crate::raster::PACKS_ETC1_ONLY.store(true, Relaxed);
+        }
         let shaders = Shaders::new(&shared)?;
         let cache = std::env::var_os("ZAKURO_DATA").map(|data| std::path::PathBuf::from(data).join("vk2-pipelines.bin"));
         let mut gpu = Gpu::new(shared, cache)?;
@@ -503,25 +521,61 @@ impl Renderer {
         let gpu = &mut self.gpu;
         self.textures.retain(|_, cached| {
             // one whose texels the decoding cache let go of is never asked for again
-            let keep = flushes - cached.used < TEXTURE_KEEP_FLUSHES && Arc::strong_count(&cached.texels) > 1;
+            let holders = match &cached.held {
+                Held::Texels(texels) => Arc::strong_count(texels),
+                Held::Packed(bytes) => Arc::strong_count(bytes),
+            };
+            let keep = flushes - cached.used < TEXTURE_KEEP_FLUSHES && holders > 1;
             if !keep {
                 gpu.delete_texture(cached.texture);
+                if let Some(alpha) = cached.alpha {
+                    gpu.delete_texture(alpha);
+                }
             }
             keep
         });
     }
 
-    fn texture(&mut self, bound: &BoundTexture) -> Result<TextureId, String> {
-        let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
+    /// a decoded or compressed texture on the GPU, and its alpha where that
+    /// is apart. the largest size alone.
+    fn texture(&mut self, bound: &BoundTexture) -> Result<(TextureId, Option<TextureId>), String> {
+        let key = match &bound.packed {
+            Some((_, bytes)) => bytes.as_ptr() as usize,
+            None => bound.texels.as_ptr() as usize,
+        };
         if let Some(cached) = self.textures.get_mut(&key) {
             cached.used = self.flushes;
-            return Ok(cached.texture);
+            return Ok((cached.texture, cached.alpha));
         }
-        let texture = self.gpu.create_texture(bound.width, bound.height, super::COLOR_FORMAT)?;
-        let texels = &bound.texels[..(bound.width * bound.height) as usize];
-        self.gpu.upload(texture, [0, 0, bound.width, bound.height], texels.as_flattened())?;
-        self.textures.insert(key, Cached { texture, texels: bound.texels.clone(), used: self.flushes });
-        Ok(texture)
+        let (width, height) = (bound.width, bound.height);
+        let whole = [0, 0, width, height];
+        let pixels = (width * height) as usize;
+        let (texture, alpha, held) = match &bound.packed {
+            Some((packing, bytes)) => {
+                if !matches!(packing, Packing::Etc1 | Packing::Etc1A4) {
+                    return Err("a packed texture the renderer did not ask for".to_owned());
+                }
+                // ETC1's blocks are ETC2's, half a byte a texel
+                let texture = self.gpu.create_texture(width, height, vk::Format::ETC2_R8G8B8_UNORM_BLOCK)?;
+                self.gpu.upload(texture, whole, &bytes[..pixels / 2])?;
+                let alpha = match packing {
+                    Packing::Etc1A4 => {
+                        let alpha = self.gpu.create_texture(width, height, vk::Format::R8_UNORM)?;
+                        self.gpu.upload(alpha, whole, &bytes[pixels / 2..][..pixels])?;
+                        Some(alpha)
+                    }
+                    _ => None,
+                };
+                (texture, alpha, Held::Packed(bytes.clone()))
+            }
+            None => {
+                let texture = self.gpu.create_texture(width, height, super::COLOR_FORMAT)?;
+                self.gpu.upload(texture, whole, bound.texels[..pixels].as_flattened())?;
+                (texture, None, Held::Texels(bound.texels.clone()))
+            }
+        };
+        self.textures.insert(key, Cached { texture, alpha, held, used: self.flushes });
+        Ok((texture, alpha))
     }
 
     fn upload_tables(&mut self, draw: &Draw) {
@@ -606,7 +660,15 @@ impl Renderer {
                     }
                     None => self.copy_texture(memory, drawn)?,
                 },
-                None => self.texture(texture)?,
+                None => {
+                    let (image, alpha) = self.texture(texture)?;
+                    if let Some(alpha) = alpha {
+                        // its alpha goes in the unit's second slot
+                        textures[unit + 3] = Some((alpha, sampler));
+                        units.split |= 1 << unit;
+                    }
+                    image
+                }
             };
             textures[unit] = Some((image, sampler));
             units.enabled |= 1 << unit;

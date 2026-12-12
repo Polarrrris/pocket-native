@@ -264,7 +264,7 @@ impl Backend {
 
     /// whether textures may come packed rather than decoded.
     pub(crate) fn packs(&self) -> bool {
-        !matches!(self, Backend::Vk2(_))
+        true
     }
 
     pub(crate) fn scale(&self) -> u32 {
