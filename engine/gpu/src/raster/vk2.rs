@@ -354,6 +354,9 @@ pub(crate) struct Gpu {
     failed: std::collections::HashSet<PipelineKey>,
     /// pipelines the other threads made, the time in all and the longest
     pub(crate) compiled: (u32, std::time::Duration, std::time::Duration),
+    /// passes opened and the pixels they cover, and what closed them
+    pub(crate) passes_begun: (u32, u64),
+    pub(crate) passes_ended: HashMap<&'static str, u32>,
     /// pipelines made since the cache was last saved
     unsaved: u32,
     /// time spent waiting for the GPU and how often, since last asked
@@ -411,6 +414,8 @@ impl Gpu {
                 compiling: HashMap::new(),
                 failed: Default::default(),
                 compiled: Default::default(),
+                passes_begun: Default::default(),
+                passes_ended: Default::default(),
                 shared,
                 device,
                 memory_types,
@@ -539,6 +544,7 @@ impl Gpu {
             if len > RING_SIZE {
                 return Err(format!("{len} bytes do not fit the ring"));
             }
+            self.end_pass("a full ring");
             self.flush()?;
             self.commands()?;
         }
@@ -603,7 +609,7 @@ impl Gpu {
 
     pub(crate) fn delete_texture(&mut self, id: TextureId) {
         if self.target.0 == Some(id) || self.target.1 == Some(id) {
-            self.end_pass();
+            self.end_pass("a texture gone");
             self.target = (None, None);
         }
         if let Some(texture) = self.textures.remove(&id) {
@@ -632,7 +638,7 @@ impl Gpu {
         if old == layout && !written {
             return Ok(());
         }
-        self.end_pass();
+        self.end_pass("a drawn texture read");
         let commands = self.commands()?;
         let (source, source_access) = usage_of(old);
         let (target, target_access) = usage_of(layout);
@@ -667,7 +673,7 @@ impl Gpu {
 
     fn write(&mut self, id: TextureId, aspect: vk::ImageAspectFlags, rect: [u32; 4], bytes: &[u8]) -> Result<(), String> {
         self.room(bytes.len() as u64 + 16)?;
-        self.end_pass();
+        self.end_pass("an upload");
         self.transition(id, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
         let at = self.push(bytes, 16);
         let texture = &self.textures[&id];
@@ -705,7 +711,7 @@ impl Gpu {
     fn read(&mut self, id: TextureId, aspect: vk::ImageAspectFlags, rect: [u32; 4], bytes_each: u32) -> Result<Vec<u8>, String> {
         let len = (rect[2] * rect[3] * bytes_each) as u64;
         self.room(len + 16)?;
-        self.end_pass();
+        self.end_pass("a read back");
         self.transition(id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         let ring = &mut self.frames[self.frame].ring;
         let at = ring.used.next_multiple_of(16);
@@ -746,7 +752,7 @@ impl Gpu {
         if !self.recording {
             return Ok(());
         }
-        self.end_pass();
+        self.end_pass("a submit");
         let frame = &mut self.frames[self.frame];
         let commands = [frame.commands];
         // SAFETY: the buffer is recording, on the one thread that submits
@@ -764,13 +770,14 @@ impl Gpu {
     /// the textures draws go to from here on, as binding a framebuffer does.
     pub(crate) fn set_target(&mut self, color: Option<TextureId>, depth: Option<TextureId>) {
         if self.target != (color, depth) {
-            self.end_pass();
+            self.end_pass("another target");
             self.target = (color, depth);
         }
     }
 
-    fn end_pass(&mut self) {
+    fn end_pass(&mut self, why: &'static str) {
         if self.rendering {
+            *self.passes_ended.entry(why).or_default() += 1;
             // SAFETY: a pass is open in the recording buffer
             unsafe { self.device.cmd_end_rendering(self.frames[self.frame].commands) };
             self.rendering = false;
@@ -837,6 +844,8 @@ impl Gpu {
         }
         // SAFETY: recording, the attachments in the layouts named
         unsafe { self.device.cmd_begin_rendering(commands, &info) };
+        self.passes_begun.0 += 1;
+        self.passes_begun.1 += u64::from(extent.width) * u64::from(extent.height);
         self.rendering = true;
         Ok(extent)
     }
@@ -996,6 +1005,7 @@ impl Gpu {
             + draw.tables.len()
             + draw.shading.len();
         if self.sets_used + 1 >= SETS_A_FRAME || self.draws >= DRAWS_A_SUBMIT {
+            self.end_pass("40 draws");
             self.flush()?;
         }
         self.heap_room(draw)?;
@@ -1158,6 +1168,7 @@ impl Gpu {
         if self.sets_used + 1 >= SETS_A_FRAME {
             self.flush()?;
         }
+        self.end_pass("a transfer");
         self.commands()?;
         let nearest = self.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
         self.transition(source, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
@@ -1196,7 +1207,7 @@ impl Gpu {
     /// stencil both.
     pub(crate) fn copy(&mut self, source: TextureId, from: [u32; 2], target: TextureId, to: [u32; 2], size: [u32; 2]) -> Result<(), String> {
         self.commands()?;
-        self.end_pass();
+        self.end_pass("a copy");
         self.transition(source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         self.transition(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
         let (s, t) = (&self.textures[&source], &self.textures[&target]);
@@ -1212,7 +1223,7 @@ impl Gpu {
     /// by two corners.
     pub(crate) fn blit(&mut self, source: TextureId, from: [[u32; 2]; 2], target: TextureId, to: [[u32; 2]; 2]) -> Result<(), String> {
         self.commands()?;
-        self.end_pass();
+        self.end_pass("a copy");
         self.transition(source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         self.transition(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
         let (s, t) = (&self.textures[&source], &self.textures[&target]);
@@ -1255,7 +1266,7 @@ impl Gpu {
     /// has the GPU put a colour texture into a readback buffer.
     pub(crate) fn fill_readback(&mut self, readback: usize, id: TextureId) -> Result<(), String> {
         self.commands()?;
-        self.end_pass();
+        self.end_pass("a screen");
         self.transition(id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         let texture = &self.textures[&id];
         let buffer = &self.readbacks[readback];

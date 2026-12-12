@@ -113,6 +113,13 @@ struct Counts {
     /// of them, the CPU placed, and how often the GPU could not shade one
     placed: u32,
     refused: u32,
+    /// of the draws testing depth, the ones whose shader writes it or throws
+    /// pixels away, which costs the GPU its early depth test
+    tested: u32,
+    deep: u32,
+    holed: u32,
+    /// screens handed to the panel
+    screens: u32,
     transfers: u32,
     copies: u32,
     /// transfers and texture copies left to the CPU, and the last one
@@ -657,6 +664,11 @@ impl Renderer {
             scissor: [left, bottom + raise, right - left, top - bottom],
             depth_range,
         };
+        if output.depth.is_some() {
+            self.counts.tested += 1;
+            self.counts.deep += writes_depth as u32;
+            self.counts.holed += r[crate::registers::REG_ALPHA_TEST] & 1;
+        }
         if output.color_mask != 0 {
             self.surfaces[color].drew(rows);
         }
@@ -1194,6 +1206,7 @@ impl Renderer {
     /// the picture for a screen's panel: the one taken a presentation ago,
     /// which the GPU is done with, while this one is being taken.
     pub(crate) fn show(&mut self, index: usize, screen: ScreenRef) -> Result<Option<(Arc<Vec<u8>>, ScreenRef)>, String> {
+        self.counts.screens += 1;
         let turn = self.turn[index];
         self.turn[index] ^= 1;
         let now = self.screens[index][turn];
@@ -1227,6 +1240,19 @@ impl Renderer {
         if made > 0 {
             log::info!("vk2: {made} pipelines compiled, {:.1} s of compiling, the longest {:.1} s", took.as_secs_f32(), longest.as_secs_f32());
         }
+        let (passes, pixels) = std::mem::take(&mut self.gpu.passes_begun);
+        let mut ended: Vec<_> = self.gpu.passes_ended.drain().collect();
+        ended.sort_by_key(|&(_, times)| std::cmp::Reverse(times));
+        let ended: Vec<String> = ended.iter().map(|(why, times)| format!("{why} x{times}")).collect();
+        log::info!(
+            "vk2: {passes} passes over {:.1} Mpixel, {} screens shown, ended by {}; of {} draws testing depth {} write it in the shader and {} discard",
+            pixels as f64 / 1e6,
+            self.counts.screens,
+            ended.join(", "),
+            self.counts.tested,
+            self.counts.deep,
+            self.counts.holed,
+        );
         let (compiling, oldest) = self.gpu.compiling();
         if compiling > 0 {
             log::info!("vk2: {compiling} pipelines compiling, the oldest for {oldest:.0} s");
