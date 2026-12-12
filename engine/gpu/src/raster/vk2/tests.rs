@@ -233,7 +233,69 @@ fn a_draw_is_written_back_to_memory() {
     // memory holds a colour of its own where nothing draws
     memory.0[COLOR as usize..COLOR as usize + 1024].fill(0x77);
     renderer.draw(&mut memory, &draw).unwrap();
+    use crate::raster::host::Transfer;
+    use crate::raster::DrawnTexture;
+    // shown: transferred linear on the GPU, both ways up
+    const SHOWN: u32 = 0x10000;
+    const FLIPPED: u32 = 0x11000;
+    let transfer = |output, flip| Transfer {
+        input: COLOR,
+        output,
+        input_width: 16,
+        input_height: 16,
+        output_width: 16,
+        output_height: 16,
+        copy: (16, 16),
+        scale: (1, 1),
+        flip,
+        input_linear: false,
+        output_tiled: false,
+        input_format: ColorFormat::Rgba8,
+        output_format: ColorFormat::Rgb8,
+        column: 0,
+    };
+    assert!(renderer.display_transfer(&mut memory, &transfer(SHOWN, false)).unwrap());
+    assert!(renderer.display_transfer(&mut memory, &transfer(FLIPPED, true)).unwrap());
+    let screen = renderer.screen(SHOWN, (16, 16), 16, ColorFormat::Rgb8, &[]).expect("a screen");
+    let (picture, _) = renderer.picture(screen).unwrap().expect("a picture");
+    let at = |x: usize, y: usize| &picture[(y * 16 + x) * 4..][..4];
+    // turned upright, the picture's (x, y) is memory's (15 - y, x)
+    assert_eq!(at(14, 14), [10, 20, 30, 255]);
+    assert_eq!(at(1, 1), [0x77, 0x77, 0x77, 255]);
+    // and again through the presentation's two slots
+    for _ in 0..3 {
+        let (shown, _) = renderer.show(0, screen).unwrap().expect("shown");
+        assert_eq!(&shown[..], &picture[..]);
+        renderer.submit().unwrap();
+    }
+
+    // a drawing sampled by the next draw, whole, and a part of it copied
+    let drawn = DrawnTexture { addr: COLOR, width: 16, height: 16, format: ColorFormat::Rgba8 };
+    let part = DrawnTexture { addr: COLOR + 16 * 8 * 4, width: 16, height: 8, format: ColorFormat::Rgba8 };
+    assert!(renderer.holds(&drawn) && renderer.holds(&part));
+    for (target, source, height) in [(0x12000u32, drawn, 16), (0x13000, part, 8)] {
+        let texture = BoundTexture { drawn: Some(source), texels: Arc::from(Vec::new()), width: source.width, height: source.height, ..textures[0].clone().unwrap() };
+        let textures = [Some(texture), None, None];
+        let sampled = Wanted { target, depth: None, textures: &textures, registers: &r, geometry: Geometry::Triangles(&triangles), scissor: [0, 0, 16, 16], ..draw };
+        renderer.draw(&mut memory, &sampled).unwrap();
+        renderer.sync(&mut memory, target, 1024).unwrap();
+        // every coordinate 0.5, 0.5: the source's middle, which was drawn
+        let pixel = &memory.0[(target + morton_offset(1, 14, 16, 4)) as usize..][..4];
+        assert!(pixel == [255, 30, 20, 10] || pixel == [255, 0x77, 0x77, 0x77] || pixel == [0x77; 4], "{height}: {pixel:?}");
+    }
+    // a texture copy of the drawing's tiles, on the GPU
+    const COPIED: u32 = 0x14000;
+    renderer.draw(&mut memory, &draw).unwrap();
+    assert!(renderer.texture_copy(&mut memory, COLOR, COPIED, 1024, (0, 0), (0, 0)).unwrap());
+    renderer.sync(&mut memory, COPIED, 1024).unwrap();
     renderer.flush(&mut memory).unwrap();
+    assert_eq!(memory.0[COPIED as usize..][..1024], memory.0[COLOR as usize..][..1024]);
+    renderer.sync(&mut memory, SHOWN, 0x2000).unwrap();
+    let linear = |base: u32, x: u32, y: u32| <[u8; 3]>::try_from(&memory.0[(base + (y * 16 + x) * 3) as usize..][..3]).unwrap();
+    assert_eq!(linear(SHOWN, 1, 14), [30, 20, 10]);
+    assert_eq!(linear(SHOWN, 14, 1), [0x77; 3]);
+    assert_eq!(linear(FLIPPED, 1, 1), [30, 20, 10]);
+    assert_eq!(linear(FLIPPED, 14, 14), [0x77; 3]);
     // memory's first row is the window's top
     let color = |x: u32, y: u32| <[u8; 4]>::try_from(&memory.0[(COLOR + morton_offset(x, y, 16, 4)) as usize..][..4]).unwrap();
     assert_eq!(color(1, 14), [255, 30, 20, 10], "inside, stored as ABGR");

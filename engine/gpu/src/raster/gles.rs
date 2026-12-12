@@ -197,7 +197,7 @@ impl Surface {
     }
 }
 
-fn crop(image: Arc<Vec<u8>>, screen: ScreenRef) -> Arc<Vec<u8>> {
+pub(crate) fn crop(image: Arc<Vec<u8>>, screen: ScreenRef) -> Arc<Vec<u8>> {
     let (row_pixels, rows) = screen.size;
     let (first, count) = screen.rows;
     if first == 0 && count == rows && screen.columns == row_pixels {
@@ -227,7 +227,7 @@ impl Drop for Timed {
 
 /// whether memory still holds what a surface was made from, in fast mode
 /// judged from a few spots, so a buffer the CPU rewrote whole is still seen.
-fn same(bytes: &[u8], shadow: &[u8]) -> bool {
+pub(crate) fn same(bytes: &[u8], shadow: &[u8]) -> bool {
     if !crate::fast_with(crate::speedup::SPOTS) || bytes.len() != shadow.len() || bytes.len() < 64 * 64 {
         return bytes == shadow;
     }
@@ -423,7 +423,7 @@ fn fnv(parts: &[&str]) -> u64 {
     hash
 }
 
-fn format_index(format: ColorFormat) -> i32 {
+pub(crate) fn format_index(format: ColorFormat) -> i32 {
     match format {
         ColorFormat::Rgba8 => 0,
         ColorFormat::Rgb8 => 1,
@@ -433,7 +433,7 @@ fn format_index(format: ColorFormat) -> i32 {
     }
 }
 
-fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
+pub(crate) fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
     if tiled {
         morton_offset(x, y, width, bpp) as usize
     } else {
@@ -1973,10 +1973,20 @@ impl Gles {
         let (worker, gl, compiler) = Worker::start()?;
         let worker = Arc::new(worker);
         let on = worker.clone();
-        on.run(move || Self::made(worker, gl, compiler))
+        on.run(move || Self::made(worker, gl, compiler, false))
     }
 
-    fn made(worker: Arc<Worker>, gl: GlRef, compiler: Option<Compiler>) -> Result<Gles, String> {
+    /// one that only shows pictures another renderer drew: none of a game's
+    /// programs are made for it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn panel_only() -> Result<Gles, String> {
+        let (worker, gl, compiler) = Worker::start()?;
+        let worker = Arc::new(worker);
+        let on = worker.clone();
+        on.run(move || Self::made(worker, gl, compiler, true))
+    }
+
+    fn made(worker: Arc<Worker>, gl: GlRef, compiler: Option<Compiler>, panel: bool) -> Result<Gles, String> {
         // SAFETY: on the GL thread, every object is made from its context
         unsafe {
             let name = format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION));
@@ -2093,12 +2103,14 @@ impl Gles {
                 quarters: 4,
                 natives: Default::default(),
             };
-            gles.prepare_helpers();
-            gles.preload();
-            gles.preload_precache();
-            gles.preload_vertex_list();
-            gles.prepare_stand_ins();
-            PREPARING.store(compiling() + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            if !panel {
+                gles.prepare_helpers();
+                gles.preload();
+                gles.preload_precache();
+                gles.preload_vertex_list();
+                gles.prepare_stand_ins();
+                PREPARING.store(compiling() + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(gles)
         }
     }

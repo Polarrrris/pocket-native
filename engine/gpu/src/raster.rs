@@ -918,6 +918,7 @@ pub(crate) struct DrawnTexture {
 }
 
 /// texture unit 0's configuration and backing data for one draw call.
+#[derive(Clone)]
 struct BoundTexture {
     /// the texture decoded, row by row from the top, none when it is drawn
     /// or packed.

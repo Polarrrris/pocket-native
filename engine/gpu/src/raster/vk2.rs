@@ -15,8 +15,12 @@ pub(crate) mod renderer;
 #[cfg(test)]
 mod tests;
 
-const FRAMES: usize = 3;
-const RING_SIZE: u64 = 16 << 20;
+const FRAMES: usize = 6;
+const RING_SIZE: u64 = 8 << 20;
+/// draws recorded before what there is goes to the GPU
+const DRAWS_A_SUBMIT: u32 = 40;
+/// bytes of push constants a pass takes
+const PASS_WORDS: usize = 16;
 const SETS_A_FRAME: u32 = 4096;
 pub(crate) const CONSTANTS: usize = 30;
 pub(crate) const UNITS: usize = 6;
@@ -140,6 +144,18 @@ struct Frame {
     submitted: bool,
     /// textures deleted while this frame could still read them
     garbage: Vec<Texture>,
+    /// how many times it has been recorded
+    serial: u64,
+}
+
+/// a buffer the host reads pictures back from, filled by the GPU.
+pub(crate) struct Readback {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: *mut u8,
+    len: u64,
+    /// the frame that fills it, and which recording of it
+    filled: Option<(usize, u64)>,
 }
 
 pub(crate) struct Gpu {
@@ -173,6 +189,15 @@ pub(crate) struct Gpu {
     sets_used: u32,
     /// the tables last put in the frame's ring, and where
     tables_at: Option<(u64, u64)>,
+    draws: u32,
+    /// the passes copies and transfers run as, their own set and constants
+    pass_set_layout: vk::DescriptorSetLayout,
+    pass_layout: vk::PipelineLayout,
+    pass_vertex: vk::ShaderModule,
+    passes: HashMap<(vk::ShaderModule, vk::Format), vk::Pipeline>,
+    readbacks: Vec<Readback>,
+    /// time spent waiting for the GPU and how often, since last asked
+    pub(crate) waited: (std::time::Duration, u32),
 }
 
 /// the stages and accesses that use an image in a layout
@@ -239,7 +264,20 @@ impl Gpu {
                 set: None,
                 sets_used: 0,
                 tables_at: None,
+                draws: 0,
+                pass_set_layout: vk::DescriptorSetLayout::null(),
+                pass_layout: vk::PipelineLayout::null(),
+                pass_vertex: vk::ShaderModule::null(),
+                passes: HashMap::new(),
+                readbacks: Vec::new(),
+                waited: Default::default(),
             };
+            let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            gpu.pass_set_layout = gpu.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(failed("create a set layout"))?;
+            let set_layouts = [gpu.pass_set_layout];
+            let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: PASS_WORDS as u32 * 4 }];
+            gpu.pass_layout = gpu.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges), None).map_err(failed("create a pipeline layout"))?;
+            gpu.pass_vertex = gpu.module(include_bytes!("../../shaders/vk2/full.vert.spv"))?;
             for commands in commands {
                 let fence = gpu.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(failed("create a fence"))?;
                 let ring = gpu.ring()?;
@@ -252,7 +290,7 @@ impl Gpu {
                     .device
                     .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(SETS_A_FRAME).pool_sizes(&sizes), None)
                     .map_err(failed("create a descriptor pool"))?;
-                gpu.frames.push(Frame { commands, fence, ring, sets, submitted: false, garbage: Vec::new() });
+                gpu.frames.push(Frame { commands, fence, ring, sets, submitted: false, garbage: Vec::new(), serial: 0 });
             }
             gpu.blank = gpu.create_texture(1, 1, COLOR_FORMAT)?;
             gpu.upload(gpu.blank, [0, 0, 1, 1], &[0; 4])?;
@@ -293,7 +331,9 @@ impl Gpu {
             // let go and its buffer recorded again
             unsafe {
                 if frame.submitted {
+                    let since = std::time::Instant::now();
                     self.device.wait_for_fences(&[frame.fence], true, u64::MAX).map_err(failed("wait for the GPU"))?;
+                    self.waited.0 += since.elapsed();
                     self.device.reset_fences(&[frame.fence]).map_err(failed("reset a fence"))?;
                     frame.submitted = false;
                 }
@@ -303,6 +343,7 @@ impl Gpu {
                     .map_err(failed("begin a command buffer"))?;
             }
             frame.ring.used = 0;
+            frame.serial += 1;
             for texture in std::mem::take(&mut frame.garbage) {
                 self.destroy(texture);
             }
@@ -515,7 +556,10 @@ impl Gpu {
         let frame = &self.frames[ran];
         // SAFETY: the fence says the copy is done, within the mapped buffer
         unsafe {
+            let since = std::time::Instant::now();
             self.device.wait_for_fences(&[frame.fence], true, u64::MAX).map_err(failed("wait for the GPU"))?;
+            self.waited.0 += since.elapsed();
+            self.waited.1 += 1;
             Ok(std::slice::from_raw_parts(frame.ring.mapped.add(at as usize), len as usize).to_vec())
         }
     }
@@ -535,6 +579,7 @@ impl Gpu {
         }
         frame.submitted = true;
         self.recording = false;
+        self.draws = 0;
         self.frame = (self.frame + 1) % FRAMES;
         Ok(())
     }
@@ -765,7 +810,7 @@ impl Gpu {
 
     pub(crate) fn draw(&mut self, draw: &Draw) -> Result<(), String> {
         let len: usize = draw.arrays.iter().map(|(_, bytes)| bytes.len() + 16).sum::<usize>() + draw.indices.map_or(0, |i| i.len() * 2) + draw.uniforms.len() + draw.tables.len();
-        if self.sets_used + 1 >= SETS_A_FRAME {
+        if self.sets_used + 1 >= SETS_A_FRAME || self.draws >= DRAWS_A_SUBMIT {
             self.flush()?;
         }
         self.room(len as u64 + self.uniform_alignment + self.storage_alignment + 32)?;
@@ -805,6 +850,7 @@ impl Gpu {
         };
         let set = self.descriptors(draw.textures, draw.uniforms.len() as u64, draw.tables.len() as u64, nearest)?;
 
+        self.draws += 1;
         let state = draw.state;
         let frame = &self.frames[self.frame];
         let (device, commands) = (&self.device, frame.commands);
@@ -847,6 +893,190 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    pub(crate) fn size(&self, id: TextureId) -> (u32, u32) {
+        self.textures.get(&id).map_or((0, 0), |t| (t.width, t.height))
+    }
+
+    fn pass_pipeline(&mut self, fragment: vk::ShaderModule, format: vk::Format) -> Result<vk::Pipeline, String> {
+        if let Some(&pipeline) = self.passes.get(&(fragment, format)) {
+            return Ok(pipeline);
+        }
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.pass_vertex).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
+        ];
+        let input = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+        let colors = [format];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&colors);
+        let info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(self.pass_layout)
+            .push_next(&mut rendering)];
+        // SAFETY: everything the create info points at lives until here
+        let pipeline = unsafe { self.device.create_graphics_pipelines(self.cache, &info, None) }.map_err(|(_, e)| format!("could not create a pass, {e}"))?[0];
+        self.passes.insert((fragment, format), pipeline);
+        Ok(pipeline)
+    }
+
+    /// draws a rectangle, x, y, width and height, of the target with a
+    /// fragment shader that reads the source.
+    pub(crate) fn pass(&mut self, fragment: vk::ShaderModule, target: TextureId, rect: [u32; 4], source: TextureId, push: &[u32]) -> Result<(), String> {
+        if source == target {
+            return Err("a pass reads the texture it draws into".into());
+        }
+        if self.sets_used + 1 >= SETS_A_FRAME {
+            self.flush()?;
+        }
+        self.commands()?;
+        let nearest = self.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
+        self.transition(source, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let format = self.textures.get(&target).ok_or("no such texture")?.format;
+        let pipeline = self.pass_pipeline(fragment, format)?;
+        self.set_target(Some(target), None);
+        let extent = self.begin_pass()?;
+        let frame = &self.frames[self.frame];
+        let layouts = [self.pass_set_layout];
+        // SAFETY: the pool is this frame's, the set new
+        let set = unsafe { self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(frame.sets).set_layouts(&layouts)) }.map_err(failed("allocate a set"))?[0];
+        let image = [vk::DescriptorImageInfo { sampler: nearest, image_view: self.textures[&source].view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
+        let writes = [vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image)];
+        let mut words = [0u32; PASS_WORDS];
+        words[..push.len()].copy_from_slice(push);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let [x, y, width, height] = rect;
+        let commands = frame.commands;
+        // SAFETY: inside a pass on the target, the rectangle within it
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, self.pass_layout, 0, &[set], &[]);
+            self.device.cmd_push_constants(commands, self.pass_layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+            self.device.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            self.device.cmd_set_scissor(commands, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: y as i32 }, extent: vk::Extent2D { width, height } }]);
+            self.device.cmd_draw(commands, 3, 1, 0, 0);
+        }
+        self.sets_used += 1;
+        // the draws after bind their own set again
+        self.set = None;
+        Ok(())
+    }
+
+    /// copies a rectangle between two textures of one format, depth and
+    /// stencil both.
+    pub(crate) fn copy(&mut self, source: TextureId, from: [u32; 2], target: TextureId, to: [u32; 2], size: [u32; 2]) -> Result<(), String> {
+        self.commands()?;
+        self.end_pass();
+        self.transition(source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        self.transition(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
+        let (s, t) = (&self.textures[&source], &self.textures[&target]);
+        let layers = |aspect| vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+        let at = |p: [u32; 2]| vk::Offset3D { x: p[0] as i32, y: p[1] as i32, z: 0 };
+        let region = [vk::ImageCopy::default().src_subresource(layers(s.aspect)).src_offset(at(from)).dst_subresource(layers(t.aspect)).dst_offset(at(to)).extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })];
+        // SAFETY: recording, both images in the layouts named
+        unsafe { self.device.cmd_copy_image(self.frames[self.frame].commands, s.image, s.layout, t.image, t.layout, &region) };
+        Ok(())
+    }
+
+    /// copies a rectangle of a colour texture turned upside down, each given
+    /// by two corners.
+    pub(crate) fn blit(&mut self, source: TextureId, from: [[u32; 2]; 2], target: TextureId, to: [[u32; 2]; 2]) -> Result<(), String> {
+        self.commands()?;
+        self.end_pass();
+        self.transition(source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        self.transition(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
+        let (s, t) = (&self.textures[&source], &self.textures[&target]);
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let corner = |p: [u32; 2], z: i32| vk::Offset3D { x: p[0] as i32, y: p[1] as i32, z };
+        let region = [vk::ImageBlit::default().src_subresource(layers).src_offsets([corner(from[0], 0), corner(from[1], 1)]).dst_subresource(layers).dst_offsets([corner(to[0], 0), corner(to[1], 1)])];
+        // SAFETY: recording, both images in the layouts named
+        unsafe { self.device.cmd_blit_image(self.frames[self.frame].commands, s.image, s.layout, t.image, t.layout, &region, vk::Filter::NEAREST) };
+        Ok(())
+    }
+
+    pub(crate) fn create_readback(&mut self, len: u64) -> Result<usize, String> {
+        // SAFETY: the buffer is bound to memory of its own, mapped for good
+        let made = unsafe {
+            let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(len).usage(vk::BufferUsageFlags::TRANSFER_DST), None).map_err(failed("create a buffer"))?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            use vk::MemoryPropertyFlags as M;
+            let memory = self.memory(requirements, M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED).or_else(|_| self.memory(requirements, M::HOST_VISIBLE | M::HOST_COHERENT))?;
+            self.device.bind_buffer_memory(buffer, memory, 0).map_err(failed("bind a buffer"))?;
+            let mapped = self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(failed("map a buffer"))? as *mut u8;
+            Readback { buffer, memory, mapped, len, filled: None }
+        };
+        self.readbacks.push(made);
+        Ok(self.readbacks.len() - 1)
+    }
+
+    /// has the GPU put a colour texture into a readback buffer.
+    pub(crate) fn fill_readback(&mut self, readback: usize, id: TextureId) -> Result<(), String> {
+        self.commands()?;
+        self.end_pass();
+        self.transition(id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        let texture = &self.textures[&id];
+        let buffer = &self.readbacks[readback];
+        if u64::from(texture.width * texture.height * 4) > buffer.len {
+            return Err("the picture does not fit its buffer".into());
+        }
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: texture.width, height: texture.height, depth: 1 })];
+        let frame = &self.frames[self.frame];
+        // SAFETY: recording, the buffer large enough, its write then made
+        // visible to the host
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(frame.commands, texture.image, texture.layout, buffer.buffer, &region);
+            let barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            self.device.cmd_pipeline_barrier2(frame.commands, &vk::DependencyInfo::default().memory_barriers(&barrier));
+        }
+        let at = (self.frame, frame.serial);
+        self.readbacks[readback].filled = Some(at);
+        Ok(())
+    }
+
+    /// what a readback buffer was last filled with, waiting if the GPU has
+    /// not got to it.
+    pub(crate) fn read_readback(&mut self, readback: usize) -> Result<Option<Vec<u8>>, String> {
+        let Some((frame, serial)) = self.readbacks[readback].filled else { return Ok(None) };
+        // recorded again since means it was waited on
+        if self.frames[frame].serial == serial {
+            if self.recording && self.frame == frame {
+                self.flush()?;
+            }
+            let since = std::time::Instant::now();
+            // SAFETY: the frame was handed over
+            unsafe { self.device.wait_for_fences(&[self.frames[frame].fence], true, u64::MAX) }.map_err(failed("wait for the GPU"))?;
+            if since.elapsed().as_micros() > 100 {
+                self.waited.0 += since.elapsed();
+                self.waited.1 += 1;
+            }
+        }
+        let buffer = &self.readbacks[readback];
+        // SAFETY: filled and finished, within the mapping
+        Ok(Some(unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.len as usize) }.to_vec()))
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: the GPU is idle before anything it used is destroyed
@@ -865,6 +1095,15 @@ impl Drop for Gpu {
                 self.device.destroy_buffer(frame.ring.buffer, None);
                 self.device.free_memory(frame.ring.memory, None);
             }
+            for readback in std::mem::take(&mut self.readbacks) {
+                self.device.destroy_buffer(readback.buffer, None);
+                self.device.free_memory(readback.memory, None);
+            }
+            for &pipeline in self.passes.values() {
+                self.device.destroy_pipeline(pipeline, None);
+            }
+            self.device.destroy_pipeline_layout(self.pass_layout, None);
+            self.device.destroy_descriptor_set_layout(self.pass_set_layout, None);
             for pipeline in self.pipelines.values() {
                 self.device.destroy_pipeline(*pipeline, None);
             }
