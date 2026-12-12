@@ -31,6 +31,20 @@ impl Sets {
         layout: vk::PipelineLayout,
         writes: &[vk::WriteDescriptorSet],
     ) -> Result<(), vk::Result> {
+        let set = self.make(device, commands, layout, writes)?;
+        // safe bc the set was just made for this layout
+        unsafe { device.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]) };
+        Ok(())
+    }
+
+    /// a new set holding the writes, for binding in the command buffer till it's reset
+    pub(super) fn make(
+        &mut self,
+        device: &ash::Device,
+        commands: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        writes: &[vk::WriteDescriptorSet],
+    ) -> Result<vk::DescriptorSet, vk::Result> {
         let set_layouts = [*self.layouts.get(&layout).ok_or(vk::Result::ERROR_UNKNOWN)?];
         let (pools, current) = self.pools.entry(commands).or_default();
         let set = loop {
@@ -51,14 +65,10 @@ impl Sets {
             write.descriptor_count = 1;
         }
         // safe bc the set is new, so nothing the GPU runs uses it
-        unsafe {
-            device.update_descriptor_sets(&writes, &[]);
-            device.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]);
-        }
-        Ok(())
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        Ok(set)
     }
 
-    /// frees a command buffer's sets, once the GPU is done with it.
     pub(super) fn reset(&mut self, device: &ash::Device, commands: vk::CommandBuffer) {
         if let Some((pools, current)) = self.pools.get_mut(&commands) {
             for &pool in pools.iter() {
@@ -84,6 +94,8 @@ fn new_pool(device: &ash::Device) -> Result<vk::DescriptorPool, vk::Result> {
     let sizes = [
         size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 6),
         size(vk::DescriptorType::UNIFORM_BUFFER, 1),
+        size(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, 1),
+        size(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, 4),
         size(vk::DescriptorType::STORAGE_BUFFER, 5),
         size(vk::DescriptorType::STORAGE_IMAGE, 2),
         size(vk::DescriptorType::SAMPLED_IMAGE, 1),
