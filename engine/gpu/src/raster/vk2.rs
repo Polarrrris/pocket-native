@@ -18,8 +18,8 @@ mod tests;
 
 const FRAMES: usize = 6;
 const RING_SIZE: u64 = 8 << 20;
-/// draws recorded before what there is goes to the GPU
-const DRAWS_A_SUBMIT: u32 = 40;
+/// draws recorded past which the next pass to open hands them to the GPU first
+const DRAWS_BEFORE_SUBMIT: u32 = 40;
 /// bytes of push constants a pass takes
 const PASS_WORDS: usize = 16;
 const SETS_A_FRAME: u32 = 4096;
@@ -1004,8 +1004,8 @@ impl Gpu {
             + draw.uniforms.len()
             + draw.tables.len()
             + draw.shading.len();
-        if self.sets_used + 1 >= SETS_A_FRAME || self.draws >= DRAWS_A_SUBMIT {
-            self.end_pass("40 draws");
+        if self.sets_used + 1 >= SETS_A_FRAME {
+            self.end_pass("no descriptor sets left");
             self.flush()?;
         }
         self.heap_room(draw)?;
@@ -1018,6 +1018,12 @@ impl Gpu {
             self.transition(id, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
         }
         self.transition(self.blank, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        // the GPU gets what is recorded between passes only: cutting one in
+        // two has a tiling GPU store the whole target and load it again
+        if !self.rendering && self.draws >= DRAWS_BEFORE_SUBMIT {
+            self.flush()?;
+            self.commands()?;
+        }
         let (color, depth) = self.target;
         let key = PipelineKey {
             program: draw.program,
