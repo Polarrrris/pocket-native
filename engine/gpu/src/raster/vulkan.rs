@@ -75,6 +75,11 @@ const IN_FLIGHT: usize = 3;
 const RING_FLUSH: u64 = RING_SIZE / 2;
 /// where vertex arrays that stay the same go once and stay, instead of into each batch's ring again, see Hardware::kept
 const HEAP_SIZE: u64 = 32 << 20;
+
+fn stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 /// the heap starts over b4 a draw once this much is in it, each draw finding room for the 4 MiB of arrays raw_inputs hands over at most
 const HEAP_FLUSH: u64 = HEAP_SIZE - (8 << 20);
 /// how many arrays get looked out for, past that the ones seen once go (titles put what they write each frame
@@ -440,6 +445,9 @@ impl Kind {
 /// a color or depth buffer of the guest's, kept on the GPU w/ its rows bottom first, the other way from memory, see draw
 struct Surface {
     image: Image,
+    /// how new what the image holds is, against the other surfaces over the
+    /// same memory: the higher the newer, none for what memory gave first.
+    fresh: u64,
     addr: u32,
     width: u32,
     height: u32,
@@ -601,6 +609,7 @@ impl Surface {
             Some((from, to)) => (from.min(rows.0), to.max(rows.1)),
             None => rows,
         });
+        self.fresh = stamp();
         self.replaced();
     }
 
@@ -1585,6 +1594,8 @@ pub struct Hardware {
     pub(super) why: &'static str,
     /// the buffers written back while drawing, how often each.
     pub(super) noted: Vec<(String, u32)>,
+    /// rows copied from one surface to another over the same memory.
+    pub(super) adopted: u32,
     pub(super) waited: Vec<(&'static str, std::time::Duration, u32)>,
     arrays: QuickMap<u64, Seen>,
     /// what the command buffer was last set to draw with
@@ -1844,6 +1855,7 @@ impl Hardware {
                 from_heap: 0,
                 why: "start",
                 noted: Vec::new(),
+                adopted: 0,
                 waited: Vec::new(),
                 arrays: QuickMap::default(),
                 set: Set::default(),
@@ -2478,6 +2490,86 @@ impl Hardware {
         }
     }
 
+    /// the 8x8 tiles of this surface's memory another one drew, as a range of
+    /// tiles from this one's start with the other's tile they begin at, when
+    /// the two lay their tiles out so that each lands whole on the other.
+    fn tiles_shared(&self, index: usize, other: usize) -> Option<(i64, i64, i64)> {
+        let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
+        let plain = |s: &Surface| s.tiled && s.width % 8 == 0 && s.height % 8 == 0 && s.stale.is_none() && s.cleared.is_none() && s.captured().is_none() && !s.twinned;
+        if s.kind != o.kind || !plain(s) || !plain(o) {
+            return None;
+        }
+        let (across, other_across) = ((s.width / 8) as i64, (o.width / 8) as i64);
+        if across % other_across != 0 && other_across % across != 0 {
+            return None;
+        }
+        let (first, last) = o.dirty?;
+        let tile = 64 * s.kind.bytes() as i64;
+        let offset = s.addr as i64 - o.addr as i64;
+        if offset % tile != 0 || first % 8 != 0 || last % 8 != 0 {
+            return None;
+        }
+        let offset = offset / tile;
+        let (start, end) = ((first / 8) as i64 * other_across, (last / 8) as i64 * other_across);
+        let (start, end) = (start.max(offset), end.min(offset + (s.height / 8) as i64 * across));
+        let narrow = across.min(other_across);
+        if start >= end || start % narrow != 0 || end % narrow != 0 || (start - offset) % narrow != 0 {
+            return None;
+        }
+        Some((start - offset, end - offset, offset))
+    }
+
+    /// copies those tiles from the other's image into this one's.
+    fn copy_tiles(&mut self, index: usize, other: usize, (start, end, offset): (i64, i64, i64)) -> Result<(), String> {
+        self.begin()?;
+        self.end_rendering();
+        self.barrier();
+        self.mark(Work::Copy, false);
+        let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
+        let (across, other_across) = ((s.width / 8) as i64, (o.width / 8) as i64);
+        let (height, other_height) = (s.height as i64, o.height as i64);
+        let aspect = match s.kind {
+            Kind::Color(_) => vk::ImageAspectFlags::COLOR,
+            Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        };
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+        let scale = self.scale as i64;
+        // a run of tiles lying in one row of both
+        let segment = across.min(other_across);
+        let mut regions = Vec::new();
+        let mut at = start;
+        while at < end {
+            let from = at + offset;
+            // rows of memory run down, the image's run up
+            let place = |tile: i64, across: i64, height: i64| vk::Offset3D {
+                x: (tile % across * 8 * scale) as i32,
+                y: ((height - tile / across * 8 - 8) * scale) as i32,
+                z: 0,
+            };
+            regions.push(
+                vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .src_offset(place(from, other_across, other_height))
+                    .dst_subresource(layers)
+                    .dst_offset(place(at, across, height))
+                    .extent(vk::Extent3D { width: (segment * 8 * scale) as u32, height: (8 * scale) as u32, depth: 1 }),
+            );
+            at += segment;
+        }
+        // safe bc we're recording outside rendering, every region lies inside both images, which are in the general layout
+        unsafe {
+            self.device.cmd_copy_image(self.commands, o.image.image, vk::ImageLayout::GENERAL, s.image.image, vk::ImageLayout::GENERAL, &regions);
+        }
+        let fresh = o.fresh;
+        self.unfenced = true;
+        self.barrier();
+        let s = &mut self.surfaces[index];
+        s.fresh = fresh;
+        s.replaced();
+        self.adopted += 1;
+        Ok(())
+    }
+
     fn surface_rows<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -2508,6 +2600,7 @@ impl Hardware {
                 self.uploads = true;
                 self.surfaces.push(Surface {
                     image,
+                    fresh: 0,
                     addr,
                     width,
                     height,
@@ -2542,9 +2635,18 @@ impl Hardware {
         let size = self.surfaces[index].size();
         let row = self.surfaces[index].row_bytes();
         let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
-        let others: Vec<usize> = (0..self.surfaces.len())
+        let mut others: Vec<usize> = (0..self.surfaces.len())
             .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to))
             .collect();
+        // what another drew over this one's memory stays on the GPU where its tiles line up
+        let mut adopt = Vec::new();
+        others.retain(|&other| match self.tiles_shared(index, other) {
+            Some(tiles) => {
+                adopt.push((other, tiles));
+                false
+            }
+            None => true,
+        });
         if !others.is_empty() {
             for &other in &others {
                 let note = format!("overlap: wants {} rows {rows:?}, writes back {}", self.describe(index), self.describe(other));
@@ -2581,10 +2683,22 @@ impl Hardware {
                 self.begin()?;
                 memory.read(addr, &mut bytes);
             }
+            // memory the CPU wrote since the image last had it is newer than
+            // what any surface drew there before
+            if !self.surfaces[index].shadow.is_empty() || self.surfaces[index].pixel.is_some() {
+                self.surfaces[index].fresh = stamp();
+            }
             self.upload(index, &bytes)?;
             self.surfaces[index].keep(&bytes);
         }
         self.scratch = bytes;
+        // oldest first, so the newest of them ends up on top
+        adopt.sort_by_key(|&(other, _)| self.surfaces[other].fresh);
+        for (other, tiles) in adopt {
+            if self.surfaces[other].fresh > self.surfaces[index].fresh {
+                self.copy_tiles(index, other, tiles)?;
+            }
+        }
         if !unchanged {
             // memory holds what the shadow does now, till something writes over it
             self.surfaces[index].watch = memory.watch(addr, size);
@@ -5606,7 +5720,23 @@ impl Hardware {
     }
 
     /// runs what the batch recorded, then reads the given surfaces back and writes them to guest memory
-    fn run<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
+    fn run<M: GpuMemory>(&mut self, memory: &mut M, mut dirty: Vec<usize>) -> Result<(), String> {
+        // an older buffer over the same memory left drawn would later put its
+        // rows back over these, so it goes first
+        let mut at = 0;
+        while at < dirty.len() {
+            let (addr, size, fresh) = {
+                let s = &self.surfaces[dirty[at]];
+                (s.addr, s.size(), s.fresh)
+            };
+            for i in 0..self.surfaces.len() {
+                if !dirty.contains(&i) && self.surfaces[i].fresh < fresh && self.surfaces[i].captured().is_none() && self.surfaces[i].dirty_overlaps(addr, size) {
+                    dirty.push(i);
+                }
+            }
+            at += 1;
+        }
+        dirty.sort_by_key(|&i| self.surfaces[i].fresh);
         self.begin()?;
         self.end_rendering();
 
