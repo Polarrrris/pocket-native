@@ -864,6 +864,19 @@ const STATISTICS: vk::QueryPipelineStatisticFlags = vk::QueryPipelineStatisticFl
 );
 /// timestamps a batch can take
 const TIMESTAMPS: u32 = 4096;
+/// draws recorded, unsent, past which the next render pass sends them to the GPU first
+const EARLY_FLUSH_DRAWS: u32 = 20;
+
+/// ZAKURO_EARLY_FLUSH=draws to choose, 0 sends only whole batches
+fn early_flush_draws() -> u32 {
+    static DRAWS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DRAWS.get_or_init(|| {
+        let draws = std::env::var("ZAKURO_EARLY_FLUSH").ok().and_then(|v| v.parse().ok()).unwrap_or(EARLY_FLUSH_DRAWS);
+        log::info!("vulkan sends commands early past {draws} draws, ZAKURO_EARLY_FLUSH");
+        draws
+    })
+}
+
 /// batches the times get added up over b4 they're logged
 const TIMED_BATCHES: u32 = 600;
 
@@ -904,6 +917,8 @@ struct Frame {
     ring: Buffer,
     /// the batch it holds while the GPU may still be running it
     pending: Option<u64>,
+    /// the batch's command buffers sent ahead of its last one, unfenced
+    parts: Vec<vk::CommandBuffer>,
 }
 
 /// a display transfer's registers, taken apart
@@ -1555,6 +1570,11 @@ pub struct Hardware {
     in_flight: VecDeque<Frame>,
     /// command buffers, fences and rings free for the next batch
     free: Vec<Frame>,
+    /// the parts of the batch being recorded already sent, the command buffers free to record
+    /// the next part in, and the draws recorded since the last send
+    parts: Vec<vk::CommandBuffer>,
+    spare_parts: Vec<vk::CommandBuffer>,
+    draws_unsent: u32,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     vertex_shader: vk::ShaderModule,
@@ -1826,7 +1846,7 @@ impl Hardware {
             let mut hardware = Hardware {
                 ring: unmade(),
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
-                free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), pending: None }).collect(),
+                free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), pending: None, parts: Vec::new() }).collect(),
                 blank: Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() },
                 _shared: shared,
                 direct,
@@ -1919,6 +1939,9 @@ impl Hardware {
                 light_hashes: (u64::MAX, [(0, 0); lighting::TABLES]),
                 copied_tables: Vec::new(),
                 recording: false,
+                parts: Vec::new(),
+                spare_parts: Vec::new(),
+                draws_unsent: 0,
                 uploads: false,
                 rendering: None,
                 pass: Pass::Real,
@@ -2248,35 +2271,37 @@ impl Hardware {
     }
 
     /// adds up a finished batch's times and logs them every so many
-    fn add_times(&mut self, commands: vk::CommandBuffer) -> Result<(), String> {
+    fn add_times(&mut self, parts: &[vk::CommandBuffer], commands: vk::CommandBuffer) -> Result<(), String> {
         let barriers = std::mem::take(&mut self.barriers);
         let renderings = std::mem::take(&mut self.renderings);
         let draws = std::mem::take(&mut self.draws);
         let Some(timing) = &mut self.timing else { return Ok(()) };
-        let Some((pool, marks)) = timing.pools.get_mut(&commands) else { return Ok(()) };
-        if !marks.is_empty() {
-            let mut stamps = vec![0u64; marks.len() + 1];
-            // safe bc the batch finished, its fence was waited for
-            unsafe {
-                self.device
-                    .get_query_pool_results(*pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
-                    .map_err(vk_error("read timestamps"))?;
+        for &commands in parts.iter().chain([&commands]) {
+            let Some((pool, marks)) = timing.pools.get_mut(&commands) else { continue };
+            if !marks.is_empty() {
+                let mut stamps = vec![0u64; marks.len() + 1];
+                // safe bc the batch finished, its fence was waited for
+                unsafe {
+                    self.device
+                        .get_query_pool_results(*pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
+                        .map_err(vk_error("read timestamps"))?;
+                }
+                for (i, &work) in marks.iter().enumerate() {
+                    timing.totals[work as usize] += stamps[i + 1].wrapping_sub(stamps[i]) as f64 * timing.period / 1e6;
+                }
+                marks.clear();
             }
-            for (i, &work) in marks.iter().enumerate() {
-                timing.totals[work as usize] += stamps[i + 1].wrapping_sub(stamps[i]) as f64 * timing.period / 1e6;
-            }
-            marks.clear();
-        }
-        if let Some(&pool) = timing.statistics.as_ref().and_then(|statistics| statistics.get(&commands)) {
-            let mut values = [[0u64; 4]];
-            // safe bc the batch finished, its fence was waited for
-            unsafe {
-                self.device
-                    .get_query_pool_results(pool, 0, &mut values, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
-                    .map_err(vk_error("read pipeline statistics"))?;
-            }
-            for (count, value) in timing.counts.iter_mut().zip(values[0]) {
-                *count += value;
+            if let Some(&pool) = timing.statistics.as_ref().and_then(|statistics| statistics.get(&commands)) {
+                let mut values = [[0u64; 4]];
+                // safe bc the batch finished, its fence was waited for
+                unsafe {
+                    self.device
+                        .get_query_pool_results(pool, 0, &mut values, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)
+                        .map_err(vk_error("read pipeline statistics"))?;
+                }
+                for (count, value) in timing.counts.iter_mut().zip(values[0]) {
+                    *count += value;
+                }
             }
         }
         timing.barriers += barriers;
@@ -4285,6 +4310,11 @@ impl Hardware {
         if real {
             if self.rendering != Some((color, depth)) {
                 self.end_rendering();
+                let early = early_flush_draws();
+                if early > 0 && self.draws_unsent > early {
+                    self.send_part()?;
+                    self.mark(Work::Draw, false);
+                }
                 self.barrier();
                 self.begin_rendering(color, depth);
             }
@@ -4526,6 +4556,7 @@ impl Hardware {
                 }
             }
             self.draws += 1;
+            self.draws_unsent += 1;
             match vertex_infos {
                 Some(infos) => match r.shaded.and_then(|staged| staged.index_type) {
                     Some(index_type) => {
@@ -5643,9 +5674,49 @@ impl Hardware {
         }
     }
 
+    /// sends what the batch recorded so far to the GPU, the batch going on in another command
+    /// buffer. Mali starts on a render pass only once it has it, and its guide says to send each
+    /// major one. No fence: the batch's last command buffer signals for all of them
+    fn send_part(&mut self) -> Result<(), String> {
+        self.end_rendering();
+        self.mark(Work::Other, true);
+        if let Some(&pool) = self.timing.as_ref().and_then(|timing| timing.statistics.as_ref()?.get(&self.commands)) {
+            // safe bc it was begun when the command buffer began, outside rendering
+            unsafe { self.device.cmd_end_query(self.commands, pool, 0) };
+        }
+        let next = match self.spare_parts.pop() {
+            Some(commands) => commands,
+            None => {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // safe bc the pool is this renderer's, used on this thread alone
+                unsafe { self.device.allocate_command_buffers(&info) }.map_err(vk_error("allocate a command buffer"))?[0]
+            }
+        };
+        // safe bc the command buffer is recording and gets submitted once, the next one isn't in use
+        unsafe {
+            self.device.end_command_buffer(self.commands).map_err(vk_error("end a command buffer"))?;
+            let buffers = [self.commands];
+            let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
+            self.device.queue_submit(self.queue, &submit, vk::Fence::null()).map_err(vk_error("submit"))?;
+            self.parts.push(std::mem::replace(&mut self.commands, next));
+            self.device
+                .begin_command_buffer(next, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(vk_error("begin a command buffer"))?;
+        }
+        // a new command buffer has nothing bound
+        self.set = Set::default();
+        self.pushed = [None; BINDINGS];
+        self.draws_unsent = 0;
+        self.start_timing()
+    }
+
     /// hands the batch being recorded to the GPU w/o waiting for it
     /// recording goes on in another command buffer, once the GPU's done w/ the batch that used it last
     fn submit(&mut self) -> Result<(), String> {
+        self.draws_unsent = 0;
         if !self.recording {
             return Ok(());
         }
@@ -5673,6 +5744,7 @@ impl Hardware {
             fence: std::mem::replace(&mut self.fence, next.fence),
             ring: std::mem::replace(&mut self.ring, next.ring),
             pending: Some(self.batch),
+            parts: std::mem::take(&mut self.parts),
         };
         self.in_flight.push_back(submitted);
         for surface in &mut self.surfaces {
@@ -5808,7 +5880,16 @@ impl Hardware {
         }
         self.sets.reset(&self.device, frame.commands);
         let batch = frame.pending.take();
-        self.add_times(frame.commands)?;
+        for &part in &frame.parts {
+            self.sets.reset(&self.device, part);
+        }
+        let parts = std::mem::take(&mut frame.parts);
+        self.add_times(&parts, frame.commands)?;
+        for part in parts {
+            // safe bc the batch's fence, signalled after every part of it, was waited for
+            unsafe { self.device.reset_command_buffer(part, vk::CommandBufferResetFlags::empty()) }.map_err(vk_error("reset a command buffer"))?;
+            self.spare_parts.push(part);
+        }
         self.free.push(frame);
         // the buffers pictures were uploaded from in it
         if let Some(batch) = batch {
