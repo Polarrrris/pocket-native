@@ -1218,6 +1218,10 @@ impl Renderer {
             return Ok(());
         }
         self.gpu.save_cache();
+        let (compiling, oldest) = self.gpu.compiling();
+        if compiling > 0 {
+            log::info!("vk2: {compiling} pipelines compiling, the oldest for {oldest:.0} s");
+        }
         let (waited, waits) = std::mem::take(&mut self.gpu.waited);
         let mut written: Vec<_> = self.counts.written.drain().collect();
         written.sort_by_key(|&(_, (_, time))| std::cmp::Reverse(time));

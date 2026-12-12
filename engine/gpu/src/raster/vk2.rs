@@ -149,10 +149,122 @@ struct Texture {
     layout: vk::ImageLayout,
 }
 
+#[derive(Clone, Copy)]
 struct Program {
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
     constants: [u32; CONSTANTS],
+}
+
+fn build(device: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, program: Program, key: &PipelineKey) -> Result<vk::Pipeline, String> {
+    let entries: [vk::SpecializationMapEntry; CONSTANTS] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: i as u32 * 4, size: 4 });
+    let data: Vec<u8> = program.constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
+    let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(program.vertex).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(program.fragment).name(c"main").specialization_info(&specialization),
+    ];
+    let bindings: Vec<_> = key.arrays.iter().enumerate().map(|(i, a)| vk::VertexInputBindingDescription { binding: i as u32, stride: a.stride, input_rate: vk::VertexInputRate::VERTEX }).collect();
+    let attributes: Vec<_> = key
+        .arrays
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| a.attributes.iter().map(move |&(location, format, offset)| vk::VertexInputAttributeDescription { location, binding: i as u32, format, offset }))
+        .collect();
+    let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+    // the class of topology is fixed here, which one of it is set as drawn
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let mut attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(key.color_mask as u32));
+    if let Some(blend) = key.blend {
+        attachment = attachment
+            .blend_enable(true)
+            .color_blend_op(blend.color.0)
+            .src_color_blend_factor(blend.color.1)
+            .dst_color_blend_factor(blend.color.2)
+            .alpha_blend_op(blend.alpha.0)
+            .src_alpha_blend_factor(blend.alpha.1)
+            .dst_alpha_blend_factor(blend.alpha.2);
+    }
+    let attachments = [attachment];
+    let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    if let Some(op) = key.logic_op {
+        blend = blend.logic_op_enable(true).logic_op(op);
+    }
+    use vk::DynamicState as D;
+    let states = [
+        D::VIEWPORT,
+        D::SCISSOR,
+        D::BLEND_CONSTANTS,
+        D::CULL_MODE,
+        D::FRONT_FACE,
+        D::PRIMITIVE_TOPOLOGY,
+        D::DEPTH_TEST_ENABLE,
+        D::DEPTH_WRITE_ENABLE,
+        D::DEPTH_COMPARE_OP,
+        D::STENCIL_TEST_ENABLE,
+        D::STENCIL_OP,
+        D::STENCIL_COMPARE_MASK,
+        D::STENCIL_WRITE_MASK,
+        D::STENCIL_REFERENCE,
+    ];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let colors = [key.color];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default().depth_attachment_format(key.depth).stencil_attachment_format(key.depth);
+    if key.color != vk::Format::UNDEFINED {
+        rendering = rendering.color_attachment_formats(&colors);
+    } else {
+        blend = blend.attachments(&[]);
+    }
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering)];
+    // SAFETY: everything the create info points at lives until here
+    let pipeline = unsafe { device.create_graphics_pipelines(cache, &info, None) }.map_err(|(_, e)| format!("could not create a pipeline, {e}"))?[0];
+    Ok(pipeline)
+}
+
+/// threads that compile the pipelines draws do not wait for
+const COMPILERS: usize = 2;
+
+struct Compiler {
+    jobs: std::sync::mpsc::Sender<(PipelineKey, Program)>,
+    done: std::sync::mpsc::Receiver<(PipelineKey, Result<vk::Pipeline, String>)>,
+}
+
+impl Compiler {
+    fn new(shared: &Arc<SharedDevice>, cache: vk::PipelineCache, layout: vk::PipelineLayout) -> Result<Compiler, String> {
+        let (jobs, queued) = std::sync::mpsc::channel::<(PipelineKey, Program)>();
+        let (made, done) = std::sync::mpsc::channel();
+        let queued = Arc::new(std::sync::Mutex::new(queued));
+        for _ in 0..COMPILERS {
+            let (shared, queued, made) = (shared.clone(), queued.clone(), made.clone());
+            std::thread::Builder::new()
+                .name("vk2-pipelines".into())
+                .spawn(move || loop {
+                    let Ok((key, program)) = queued.lock().map(|queued| queued.recv()).unwrap_or(Err(std::sync::mpsc::RecvError)) else { break };
+                    // the thread keeps the device alive, the cache takes care of itself
+                    let pipeline = build(&shared.device, cache, layout, program, &key);
+                    if made.send((key, pipeline)).is_err() {
+                        break;
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(Compiler { jobs, done })
+    }
 }
 
 struct Ring {
@@ -227,6 +339,9 @@ pub(crate) struct Gpu {
     /// what the heap holds, by address, with the bytes so it is not reused
     kept: HashMap<usize, (u64, Arc<[u8]>)>,
     cache_path: Option<std::path::PathBuf>,
+    compiler: Compiler,
+    compiling: HashMap<PipelineKey, std::time::Instant>,
+    failed: std::collections::HashSet<PipelineKey>,
     /// pipelines made since the cache was last saved
     unsaved: u32,
     /// time spent waiting for the GPU and how often, since last asked
@@ -280,6 +395,9 @@ impl Gpu {
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(FRAMES as u32))
                 .map_err(failed("allocate command buffers"))?;
             let mut gpu = Gpu {
+                compiler: Compiler::new(&shared, cache, layout)?,
+                compiling: HashMap::new(),
+                failed: Default::default(),
                 shared,
                 device,
                 memory_types,
@@ -738,90 +856,50 @@ impl Gpu {
         ProgramId(self.programs.len() as u32 - 1)
     }
 
-    fn pipeline(&mut self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
+    /// the pipeline for a key. with `waits` off it is compiled on another
+    /// thread and the draw refused until it is there: the Mali compiler takes
+    /// a game's vertex program tens of seconds at worst.
+    fn pipeline(&mut self, key: &PipelineKey, waits: bool) -> Result<vk::Pipeline, String> {
+        while let Ok((key, made)) = self.compiler.done.try_recv() {
+            if let Some(started) = self.compiling.remove(&key) {
+                let took = started.elapsed().as_secs_f32();
+                if took > 1.0 {
+                    log::info!("vk2: a pipeline took {took:.1} s to compile");
+                }
+            }
+            match made {
+                Ok(pipeline) => {
+                    self.unsaved += 1;
+                    self.pipelines.insert(key, pipeline);
+                }
+                Err(error) => {
+                    log::warn!("vk2: {error}");
+                    self.failed.insert(key);
+                }
+            }
+        }
         if let Some(&pipeline) = self.pipelines.get(key) {
             return Ok(pipeline);
         }
-        let program = &self.programs[key.program.0 as usize];
-        let entries: [vk::SpecializationMapEntry; CONSTANTS] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: i as u32 * 4, size: 4 });
-        let data: Vec<u8> = program.constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
-        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(program.vertex).name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(program.fragment).name(c"main").specialization_info(&specialization),
-        ];
-        let bindings: Vec<_> = key.arrays.iter().enumerate().map(|(i, a)| vk::VertexInputBindingDescription { binding: i as u32, stride: a.stride, input_rate: vk::VertexInputRate::VERTEX }).collect();
-        let attributes: Vec<_> = key
-            .arrays
-            .iter()
-            .enumerate()
-            .flat_map(|(i, a)| a.attributes.iter().map(move |&(location, format, offset)| vk::VertexInputAttributeDescription { location, binding: i as u32, format, offset }))
-            .collect();
-        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
-        // the class of topology is fixed here, which one of it is set as drawn
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-        let mut attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(key.color_mask as u32));
-        if let Some(blend) = key.blend {
-            attachment = attachment
-                .blend_enable(true)
-                .color_blend_op(blend.color.0)
-                .src_color_blend_factor(blend.color.1)
-                .dst_color_blend_factor(blend.color.2)
-                .alpha_blend_op(blend.alpha.0)
-                .src_alpha_blend_factor(blend.alpha.1)
-                .dst_alpha_blend_factor(blend.alpha.2);
+        if self.failed.contains(key) {
+            return Err("a pipeline could not be made".to_owned());
         }
-        let attachments = [attachment];
-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        if let Some(op) = key.logic_op {
-            blend = blend.logic_op_enable(true).logic_op(op);
+        let program = self.programs[key.program.0 as usize];
+        if !waits {
+            if !self.compiling.contains_key(key) && self.compiler.jobs.send((key.clone(), program)).is_ok() {
+                self.compiling.insert(key.clone(), std::time::Instant::now());
+            }
+            return Err("a pipeline is being compiled".to_owned());
         }
-        use vk::DynamicState as D;
-        let states = [
-            D::VIEWPORT,
-            D::SCISSOR,
-            D::BLEND_CONSTANTS,
-            D::CULL_MODE,
-            D::FRONT_FACE,
-            D::PRIMITIVE_TOPOLOGY,
-            D::DEPTH_TEST_ENABLE,
-            D::DEPTH_WRITE_ENABLE,
-            D::DEPTH_COMPARE_OP,
-            D::STENCIL_TEST_ENABLE,
-            D::STENCIL_OP,
-            D::STENCIL_COMPARE_MASK,
-            D::STENCIL_WRITE_MASK,
-            D::STENCIL_REFERENCE,
-        ];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-        let colors = [key.color];
-        let mut rendering = vk::PipelineRenderingCreateInfo::default().depth_attachment_format(key.depth).stencil_attachment_format(key.depth);
-        if key.color != vk::Format::UNDEFINED {
-            rendering = rendering.color_attachment_formats(&colors);
-        } else {
-            blend = blend.attachments(&[]);
-        }
-        let info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&input)
-            .input_assembly_state(&assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth)
-            .color_blend_state(&blend)
-            .dynamic_state(&dynamic)
-            .layout(self.layout)
-            .push_next(&mut rendering)];
-        // SAFETY: everything the create info points at lives until here
-        let pipeline = unsafe { self.device.create_graphics_pipelines(self.cache, &info, None) }.map_err(|(_, e)| format!("could not create a pipeline, {e}"))?[0];
+        let pipeline = build(&self.device, self.cache, self.layout, program, key)?;
         self.unsaved += 1;
         self.pipelines.insert(key.clone(), pipeline);
         Ok(pipeline)
+    }
+
+    /// how many pipelines are being compiled, and for how long the oldest.
+    pub(crate) fn compiling(&self) -> (usize, f32) {
+        (self.compiling.len(), self.compiling.values().map(|started| started.elapsed().as_secs_f32()).fold(0.0, f32::max))
     }
 
     /// the set holding a draw's textures, its blocks bound at the ring's
@@ -929,7 +1007,7 @@ impl Gpu {
             color: color.map_or(vk::Format::UNDEFINED, |id| self.textures[&id].format),
             depth: depth.map_or(vk::Format::UNDEFINED, |id| self.textures[&id].format),
         };
-        let pipeline = self.pipeline(&key)?;
+        let pipeline = self.pipeline(&key, draw.shading.is_empty())?;
         self.begin_pass()?;
         // each blob's place: in the heap or with this frame
         let blobs: Vec<(bool, u64)> = draw
@@ -1222,6 +1300,11 @@ impl Drop for Gpu {
                 self.device.free_memory(frame.ring.memory, None);
             }
             self.save_cache();
+            // a compile still going uses the layout and the cache: the rest
+            // goes with the process, the threads holding the device alive
+            if !self.compiling.is_empty() {
+                return;
+            }
             self.device.destroy_buffer(self.heap.buffer, None);
             self.device.free_memory(self.heap.memory, None);
             for readback in std::mem::take(&mut self.readbacks) {
