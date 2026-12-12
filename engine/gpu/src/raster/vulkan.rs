@@ -50,6 +50,7 @@ use hasher::{QuickMap, QuickSet};
 
 mod hasher;
 mod sets;
+mod states;
 
 const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/vk/shade.vert.spv");
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster.vert.spv");
@@ -228,6 +229,8 @@ struct ShadingStaged {
     index_type: Option<vk::IndexType>,
     /// are the inputs the heap's instead of the ring's
     kept: bool,
+    /// what the vertex shader reads but where its arrays start, hashed
+    alike: u64,
     /// the inputs as vertex buffers, none when the hardware can't fetch them
     fetch: Option<Fetch>,
 }
@@ -301,6 +304,45 @@ fn barrier_waiters() -> vk::PipelineStageFlags2 {
                 | S::COLOR_ATTACHMENT_OUTPUT
                 | S::COMPUTE_SHADER
                 | S::ALL_TRANSFER
+        }
+    }
+}
+
+/// how many draws follow one like them in all but their meshes, which could go as one
+#[derive(Default)]
+struct Merging {
+    last: Option<u64>,
+    draws: u32,
+    alike: u32,
+    /// of them, meshes of no more than 96 indices
+    small: u32,
+}
+
+impl Merging {
+    fn count(&mut self, r: &Recorded, rendering: u64) {
+        use std::hash::{Hash, Hasher};
+        let Some(shaded) = r.shaded else {
+            self.last = None;
+            return;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (rendering, vk::Handle::as_raw(r.pipeline), r.color, r.depth, r.uniforms, r.tables, shaded.alike).hash(&mut hasher);
+        r.views.iter().chain(&r.alphas).for_each(|&view| vk::Handle::as_raw(view).hash(&mut hasher));
+        r.samplers.iter().for_each(|&sampler| vk::Handle::as_raw(sampler).hash(&mut hasher));
+        let v = r.viewport;
+        [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits).hash(&mut hasher);
+        (r.scissor.offset.x, r.scissor.offset.y, r.scissor.extent.width, r.scissor.extent.height).hash(&mut hasher);
+        (r.cull.as_raw(), r.depth_test, r.depth_compare.as_raw(), r.depth_write, r.stencil_test, r.stencil, r.writable).hash(&mut hasher);
+        (r.blend, r.color_mask, r.logic_op, r.blend_constants.map(f32::to_bits), r.topology.as_raw()).hash(&mut hasher);
+        let key = hasher.finish();
+        self.draws += 1;
+        if self.last.replace(key) == Some(key) {
+            self.alike += 1;
+            self.small += (r.count <= 96) as u32;
+        }
+        if self.draws == 5000 {
+            log::info!("vulkan: of 5000 draws {} were like the one before in all but their meshes, {} of those small", self.alike, self.small);
+            (self.draws, self.alike, self.small) = (0, 0, 0);
         }
     }
 }
@@ -1402,6 +1444,8 @@ struct Queue {
     translations: VecDeque<Job>,
     generic: VecDeque<Job>,
     compiles: Vec<Job>,
+    /// pipelines from the game's earlier runs, for when nothing else waits
+    later: VecDeque<Job>,
     stopped: bool,
     /// pipelines compiled since the cache was last kept on disk, and when that was, a thread w/ nothing else to do sees to it
     compiled: usize,
@@ -1437,6 +1481,7 @@ impl Compiler {
             translations: VecDeque::new(),
             generic: VecDeque::new(),
             compiles: Vec::new(),
+            later: VecDeque::new(),
             stopped: false,
             compiled: 0,
             saved: std::time::Instant::now(),
@@ -1467,6 +1512,18 @@ impl Compiler {
         self.outstanding += 1;
     }
 
+    /// queues a job for when nothing else waits, not w/o threads
+    fn send_later(&mut self, job: Job) -> bool {
+        if self.threads.is_empty() {
+            return false;
+        }
+        let (queue, ready) = &*self.queue;
+        queue.lock().unwrap_or_else(PoisonError::into_inner).later.push_back(job);
+        ready.notify_one();
+        self.outstanding += 1;
+        true
+    }
+
     /// queues a job for the threads, or gives it back when there are none
     fn send(&mut self, job: Job) -> Option<Job> {
         if self.threads.is_empty() {
@@ -1491,6 +1548,7 @@ impl Compiler {
         waiting.translations.clear();
         waiting.generic.clear();
         waiting.compiles.clear();
+        waiting.later.clear();
         ready.notify_all();
         drop(waiting);
         for thread in self.threads.drain(..) {
@@ -1526,7 +1584,12 @@ fn compile(
                 return;
             }
             if let Some(job) =
-                waiting.translations.pop_front().or_else(|| waiting.generic.pop_front()).or_else(|| waiting.compiles.pop())
+                waiting
+                    .translations
+                    .pop_front()
+                    .or_else(|| waiting.generic.pop_front())
+                    .or_else(|| waiting.compiles.pop())
+                    .or_else(|| waiting.later.pop_front())
             {
                 break job;
             }
@@ -1796,6 +1859,9 @@ pub struct Hardware {
     last_translation: Option<(ProgramKey, Translation)>,
     /// the modules made, by their source, programs differing only in words they never run share them, and so their pipelines
     modules: HashMap<String, vk::ShaderModule>,
+    /// the list of what the game drew with, for its next start
+    states: Option<states::States>,
+    merging: Merging,
     /// do draws wait for their translations and pipelines instead of drawing the same thru others meanwhile
     waits: bool,
     /// do draws always go thru the generic fragment shader, to compare the two
@@ -2087,6 +2153,8 @@ impl Hardware {
                 translated: QuickMap::default(),
                 last_translation: None,
                 modules: HashMap::new(),
+                states: None,
+                merging: Merging::default(),
                 // to draw thru the pipeline made for each draw from the first on, like the tests do
                 waits: cfg!(test) || std::env::var_os("ZAKURO_WAIT_FOR_SHADERS").is_some(),
                 generic: std::env::var_os("ZAKURO_GENERIC_SHADERS").is_some(),
@@ -2214,6 +2282,7 @@ impl Hardware {
                     hardware.compiler.send_generic(Job::Compile(key, module));
                 }
             }
+            hardware.prepare_states();
             Ok(hardware)
         }
     }
@@ -3600,6 +3669,9 @@ impl Hardware {
             started.elapsed().as_secs_f64() * 1000.0
         );
         self.pipelines.insert(key, pipeline);
+        if let Some(states) = &mut self.states {
+            states.pipeline(&key);
+        }
         Some(pipeline)
     }
 
@@ -3992,6 +4064,9 @@ impl Hardware {
 
     /// takes in what the compiler made since last time
     fn collect(&mut self) {
+        if let Some(states) = &mut self.states {
+            states.keep(false);
+        }
         while self.compiler.outstanding > 0 {
             let Ok(made) = self.compiler.made.try_recv() else {
                 break;
@@ -4025,6 +4100,9 @@ impl Hardware {
                     }
                 };
                 self.translated.insert(key, Translation::Done(module));
+                if let Some(states) = &mut self.states {
+                    states.program(key, &words, module);
+                }
             }
             // the compiler said why
             Made::Translated(key, Err(_)) => {
@@ -4033,6 +4111,9 @@ impl Hardware {
             Made::Compiled(key, Ok(pipeline)) => match self.pipelines.entry(key) {
                 Entry::Vacant(entry) => {
                     entry.insert(pipeline);
+                    if let Some(states) = &mut self.states {
+                        states.pipeline(&key);
+                    }
                 }
                 // a draw made it meanwhile
                 // safe bc nothing recorded uses the one just made
@@ -4147,6 +4228,17 @@ impl Hardware {
         words.extend([x, y, width, height].map(f32::to_bits));
         words.extend_from_slice(attributes.as_flattened());
         words.extend(defaults.as_flattened().iter().map(|value| value.to_bits()));
+        let alike = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let starts = block.words.len() - 2 * INPUT_REGISTERS * 4;
+            block.words[..starts].hash(&mut hasher);
+            for attribute in attributes {
+                attribute[1..].hash(&mut hasher);
+            }
+            defaults.as_flattened().iter().for_each(|value| value.to_bits().hash(&mut hasher));
+            hasher.finish()
+        };
         let uniforms = self.stage_block(&mut block, SHADING_SIZE, self.storage_alignment);
         self.shading = block;
         let uniforms = uniforms?;
@@ -4173,7 +4265,7 @@ impl Hardware {
             if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes && were_kept == kept {
                 let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), inputs, indices];
                 let fetch = fetch_of(registers, &attributes, inputs.0);
-                return Ok(ShadingStaged { ranges, index_type, kept, fetch });
+                return Ok(ShadingStaged { ranges, index_type, kept, alike, fetch });
             }
         }
 
@@ -4234,7 +4326,7 @@ impl Hardware {
         }
         let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), (inputs, input_bytes), (indices, index_bytes)];
         let fetch = fetch_of(registers, &attributes, inputs);
-        Ok(ShadingStaged { ranges, index_type, kept, fetch })
+        Ok(ShadingStaged { ranges, index_type, kept, alike, fetch })
     }
 
     /// where the heap has each of a draw's arrays,
@@ -4871,6 +4963,7 @@ impl Hardware {
             }
             self.draws += 1;
             self.draws_unsent += 1;
+            self.merging.count(r, self.renderings);
             match vertex_infos {
                 Some(infos) => {
                 // a translated program's pipeline takes them as vertex buffers
@@ -6507,6 +6600,9 @@ impl Drop for Hardware {
     fn drop(&mut self) {
         // the compiler first, it uses the cache, the layout and the modules
         let unclaimed = self.compiler.finish();
+        if let Some(states) = &mut self.states {
+            states.keep(true);
+        }
         // safe bc this waits for the GPU b4 anything it uses goes
         unsafe {
             let _ = self.device.device_wait_idle();
