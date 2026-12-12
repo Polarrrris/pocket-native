@@ -2373,6 +2373,9 @@ pub fn draw<M: GpuMemory>(
             if rasterize(registers, memory, resources, vertices) != NOT_FETCHED {
                 return vertex_count;
             }
+        } else {
+            #[cfg(feature = "vulkan")]
+            backend::SKIPPED[backend::UNFETCHED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
     let (unique, order) = if indexed {
@@ -2422,6 +2425,8 @@ pub fn draw_immediate<M: GpuMemory>(
         .iter()
         .map(|attributes| map_inputs(registers, REG_VS_BLOCK, &attributes[..count]))
         .collect();
+    #[cfg(feature = "vulkan")]
+    backend::SKIPPED[backend::IMMEDIATE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let vertices = Vertices::Unshaded { vertex_shader, geometry_shader, inputs: &inputs, order: None };
     rasterize(registers, memory, resources, vertices)
 }
@@ -2626,6 +2631,14 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         let takes = fetched.is_some() || !hardware.is_vulkan();
         #[cfg(not(feature = "vulkan"))]
         let takes = true;
+        #[cfg(feature = "vulkan")]
+        if takes && hardware.is_vulkan() {
+            if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
+                backend::SKIPPED[backend::GEOMETRY].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if !whole {
+                backend::SKIPPED[backend::PARTIAL_TILES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if takes && hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
             let vertex = |i: usize| match fetched {
                 Some((_, counted, _)) => counted[i],

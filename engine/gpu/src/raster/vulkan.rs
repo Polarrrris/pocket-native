@@ -358,6 +358,9 @@ pub(super) enum Inputs<'a> {
 pub(super) struct RawInputs {
     /// each array's bytes from the first vertex the draw uses to the last, as an addr and a length in one piece of host memory
     pub(super) arrays: Vec<(u32, u32)>,
+    /// each array's bytes when they are not rewritten every frame, the same
+    /// allocation for as long as they stay the same.
+    pub(super) held: Vec<Option<Arc<[u8]>>>,
     /// for each input register, the attribute an array gives it
     pub(super) fields: [Option<RawField>; INPUT_REGISTERS],
     /// what each register reads where no attribute gives a component
@@ -1572,6 +1575,15 @@ pub struct Hardware {
     /// vertex arrays kept across batches, how much of it they take, and the arrays draws read, by addr and length, see kept
     heap: Buffer,
     heap_used: u64,
+    /// where the heap has the held arrays, by their allocation, which the
+    /// entry keeps alive: none for one seen only once.
+    held: QuickMap<usize, (Arc<[u8]>, Option<u32>)>,
+    held_bytes: u64,
+    /// draws that read their arrays from the heap.
+    pub(super) from_heap: u32,
+    /// what the renderer is doing, for the time it waits for the GPU.
+    pub(super) why: &'static str,
+    pub(super) waited: Vec<(&'static str, std::time::Duration, u32)>,
     arrays: QuickMap<u64, Seen>,
     /// what the command buffer was last set to draw with
     set: Set,
@@ -1825,6 +1837,11 @@ impl Hardware {
                 used: 0,
                 heap: unmade(),
                 heap_used: 0,
+                held: QuickMap::default(),
+                held_bytes: 0,
+                from_heap: 0,
+                why: "start",
+                waited: Vec::new(),
                 arrays: QuickMap::default(),
                 set: Set::default(),
                 pushed: [None; BINDINGS],
@@ -3702,6 +3719,9 @@ impl Hardware {
     /// which later batches read it from while memory has nothing written over it (like most of a title's models),
     /// and the ring takes the ones a title writes each frame
     fn kept<M: GpuMemory>(&mut self, memory: &mut M, raw: &RawInputs) -> Option<[u32; 12]> {
+        if !raw.held.is_empty() {
+            return self.kept_held(raw);
+        }
         let mut starts = [0u32; 12];
         let mut kept = true;
         for (start, &(addr, len)) in starts.iter_mut().zip(&raw.arrays) {
@@ -3741,6 +3761,42 @@ impl Hardware {
         kept.then_some(starts)
     }
 
+    /// like kept, for arrays whose bytes the caller holds: one seen a second
+    /// time goes to the heap and stays there. A draw reads all its arrays
+    /// from one place, so it takes all of them being there.
+    fn kept_held(&mut self, raw: &RawInputs) -> Option<[u32; 12]> {
+        let mut starts = [0u32; 12];
+        let mut all = true;
+        for (start, held) in starts.iter_mut().zip(&raw.held) {
+            let Some(bytes) = held else {
+                all = false;
+                continue;
+            };
+            match self.held.get_mut(&(bytes.as_ptr() as usize)) {
+                Some((_, Some(at))) => *start = *at,
+                Some((_, at)) => {
+                    let (to, room) = (self.heap_used, (bytes.len().div_ceil(4) * 4 + 4) as u64);
+                    if to + room > HEAP_SIZE {
+                        all = false;
+                        continue;
+                    }
+                    // safe bc the heap is mapped for its whole size and the range is inside it, past what any batch reads
+                    unsafe { std::slice::from_raw_parts_mut(self.heap.mapped.add(to as usize), bytes.len()) }.copy_from_slice(bytes);
+                    self.heap_used = to + room;
+                    *at = Some(to as u32);
+                    *start = to as u32;
+                }
+                None => {
+                    self.held_bytes += bytes.len() as u64;
+                    self.held.insert(bytes.as_ptr() as usize, (bytes.clone(), None));
+                    all = false;
+                }
+            }
+        }
+        self.from_heap += all as u32;
+        all.then_some(starts)
+    }
+
     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
         let pass = self.pass;
         if pass == Pass::Twin && !self.twins {
@@ -3768,11 +3824,13 @@ impl Hardware {
             self.arrays.retain(|_, seen| seen.at.is_some());
         }
         // the batches reading the heap finish b4 it starts over, which takes way more frames than are in flight
-        if self.heap_used > HEAP_FLUSH || self.arrays.len() > MOST_ARRAYS / 2 {
+        if self.heap_used > HEAP_FLUSH || self.arrays.len() > MOST_ARRAYS / 2 || self.held.len() > MOST_ARRAYS / 2 || self.held_bytes > HEAP_SIZE {
             self.submit()?;
             self.wait()?;
             self.heap_used = 0;
             self.arrays.clear();
+            self.held.clear();
+            self.held_bytes = 0;
         }
         self.begin()?;
 
@@ -5455,7 +5513,13 @@ impl Hardware {
         let Some(mut frame) = self.in_flight.pop_front() else { return Ok(()) };
         // safe bc the fence belongs to the batch, and the command buffer only gets reset once the GPU is done w/ it
         unsafe {
+            let from = std::time::Instant::now();
             self.device.wait_for_fences(&[frame.fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
+            let took = from.elapsed();
+            match self.waited.iter_mut().find(|(why, ..)| *why == self.why) {
+                Some((_, total, times)) => (*total, *times) = (*total + took, *times + 1),
+                None => self.waited.push((self.why, took, 1)),
+            }
             self.device.reset_fences(&[frame.fence]).map_err(vk_error("reset a fence"))?;
             self.device
                 .reset_command_buffer(frame.commands, vk::CommandBufferResetFlags::empty())
