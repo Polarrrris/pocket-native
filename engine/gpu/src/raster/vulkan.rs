@@ -1583,6 +1583,8 @@ pub struct Hardware {
     pub(super) from_heap: u32,
     /// what the renderer is doing, for the time it waits for the GPU.
     pub(super) why: &'static str,
+    /// the buffers written back while drawing, how often each.
+    pub(super) noted: Vec<(String, u32)>,
     pub(super) waited: Vec<(&'static str, std::time::Duration, u32)>,
     arrays: QuickMap<u64, Seen>,
     /// what the command buffer was last set to draw with
@@ -1841,6 +1843,7 @@ impl Hardware {
                 held_bytes: 0,
                 from_heap: 0,
                 why: "start",
+                noted: Vec::new(),
                 waited: Vec::new(),
                 arrays: QuickMap::default(),
                 set: Set::default(),
@@ -2462,6 +2465,19 @@ impl Hardware {
             .fold(height, u32::max)
     }
 
+    fn describe(&self, index: usize) -> String {
+        let s = &self.surfaces[index];
+        format!("{:?} {:08X} {}x{}{} drawn {:?} filled over {:?}", s.kind, s.addr, s.width, s.height, if s.tiled { "" } else { " linear" }, s.dirty, s.stale)
+    }
+
+    fn note(&mut self, note: String) {
+        if let Some((_, times)) = self.noted.iter_mut().find(|(known, _)| *known == note) {
+            *times += 1;
+        } else if self.noted.len() < 32 {
+            self.noted.push((note, 1));
+        }
+    }
+
     fn surface_rows<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -2530,7 +2546,13 @@ impl Hardware {
             .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to))
             .collect();
         if !others.is_empty() {
+            for &other in &others {
+                let note = format!("overlap: wants {} rows {rows:?}, writes back {}", self.describe(index), self.describe(other));
+                self.note(note);
+            }
+            self.why = "overlapping buffers";
             self.write_back(memory, others)?;
+            self.why = "draw";
             self.begin()?;
         }
         // into the last lookup's buffer, allocating a surface's worth of bytes for each costs more than reading them
@@ -2551,7 +2573,11 @@ impl Hardware {
             if self.surfaces[index].dirty.is_some() {
                 // memory changed beside rows the GPU drew and it lacks, an upload alone would lose them,
                 // they come down first along w/ what changed
+                let note = format!("memory changed beside {}", self.describe(index));
+                self.note(note);
+                self.why = "buffer changed in memory";
                 self.write_back(memory, vec![index])?;
+                self.why = "draw";
                 self.begin()?;
                 memory.read(addr, &mut bytes);
             }
@@ -3818,15 +3844,19 @@ impl Hardware {
         // blocks used again add nothing to the ring, so a batch can run on past where it used to get handed over,
         // which moves when that happens but not what's drawn
         if self.used > RING_FLUSH {
+            self.why = "ring full";
             self.submit()?;
+            self.why = "draw";
         }
         if self.arrays.len() > MOST_ARRAYS {
             self.arrays.retain(|_, seen| seen.at.is_some());
         }
         // the batches reading the heap finish b4 it starts over, which takes way more frames than are in flight
         if self.heap_used > HEAP_FLUSH || self.arrays.len() > MOST_ARRAYS / 2 || self.held.len() > MOST_ARRAYS / 2 || self.held_bytes > HEAP_SIZE {
+            self.why = "heap reset";
             self.submit()?;
             self.wait()?;
+            self.why = "draw";
             self.heap_used = 0;
             self.arrays.clear();
             self.held.clear();
