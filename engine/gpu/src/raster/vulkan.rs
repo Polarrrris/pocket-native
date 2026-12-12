@@ -227,6 +227,108 @@ struct ShadingStaged {
     index_type: Option<vk::IndexType>,
     /// are the inputs the heap's instead of the ring's
     kept: bool,
+    /// the inputs as vertex buffers, none when the hardware can't fetch them
+    fetch: Option<Fetch>,
+}
+
+/// a draw's input registers as vertex buffers: what each one holds, and for those read, in the
+/// order of the registers, the byte its binding starts at and its stride
+#[derive(Clone, Copy)]
+struct Fetch {
+    codes: [u8; INPUT_REGISTERS],
+    offsets: [u64; INPUT_REGISTERS],
+    strides: [u64; INPUT_REGISTERS],
+    count: u32,
+    /// is each binding a place in the inputs, or for a register no array gives, nothing
+    inputs: u16,
+}
+
+/// an attribute of no array, read but from its defaults
+const NO_ARRAY: u8 = 17;
+
+/// an attribute's format as a number from 1, the PICA's type and how many components
+fn fetch_code(ty: u32, count: u32) -> u8 {
+    (ty * 4 + count) as u8
+}
+
+/// the format for each fetch_code, set when the GPU turns out to fetch them all
+static FETCH_FORMATS: std::sync::OnceLock<[vk::Format; 18]> = std::sync::OnceLock::new();
+
+/// looks up whether the GPU fetches every format the PICA's arrays come in, ZAKURO_HW_VERTEX=0
+/// has the shader decode them like before. A format of three the GPU lacks is read as four
+fn find_fetch_formats(instance: &ash::Instance, physical: vk::PhysicalDevice) {
+    use vk::Format as F;
+    if std::env::var("ZAKURO_HW_VERTEX").is_ok_and(|v| v == "0") {
+        log::info!("switch: vertex shaders decode their inputs, ZAKURO_HW_VERTEX");
+        return;
+    }
+    let wanted = [
+        [F::R8_SSCALED, F::R8G8_SSCALED, F::R8G8B8_SSCALED, F::R8G8B8A8_SSCALED],
+        [F::R8_USCALED, F::R8G8_USCALED, F::R8G8B8_USCALED, F::R8G8B8A8_USCALED],
+        [F::R16_SSCALED, F::R16G16_SSCALED, F::R16G16B16_SSCALED, F::R16G16B16A16_SSCALED],
+        [F::R32_SFLOAT, F::R32G32_SFLOAT, F::R32G32B32_SFLOAT, F::R32G32B32A32_SFLOAT],
+    ];
+    let fetches = |format| {
+        // safe bc the device is one of this instance's
+        let properties = unsafe { instance.get_physical_device_format_properties(physical, format) };
+        properties.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+    };
+    let mut formats = [F::R32G32B32A32_SFLOAT; 18];
+    for (ty, of_type) in wanted.iter().enumerate() {
+        for (components, &format) in of_type.iter().enumerate() {
+            let format = match fetches(format) {
+                true => format,
+                false if components == 2 && fetches(of_type[3]) => {
+                    log::info!("vertex format {} is read as four components", format.as_raw());
+                    of_type[3]
+                }
+                false => {
+                    log::warn!("the GPU can't fetch vertex format {}, vertex shaders decode their inputs", format.as_raw());
+                    return;
+                }
+            };
+            formats[fetch_code(ty as u32, components as u32 + 1) as usize] = format;
+        }
+    }
+    let _ = FETCH_FORMATS.set(formats);
+    log::info!("vertex inputs are fetched by the hardware, ZAKURO_HW_VERTEX");
+}
+
+/// a draw's attributes as vertex buffers from `at` in their buffer on, none when one of them
+/// sits where the hardware can't read a component from
+fn fetch_of(registers: &[usize], attributes: &[[u32; 4]; INPUT_REGISTERS], at: u64) -> Option<Fetch> {
+    FETCH_FORMATS.get()?;
+    let mut fetch = Fetch {
+        codes: [0; INPUT_REGISTERS],
+        offsets: [0; INPUT_REGISTERS],
+        strides: [0; INPUT_REGISTERS],
+        count: 0,
+        inputs: 0,
+    };
+    for &register in registers {
+        let [start, stride, format, _] = attributes[register];
+        let (offset, ty, count) = (format & 0xFF, (format >> 8) & 0xFF, format >> 16);
+        let slot = fetch.count as usize;
+        if count == 0 {
+            fetch.codes[register] = NO_ARRAY;
+        } else {
+            let size = match ty {
+                3 => 4,
+                2 => 2,
+                _ => 1,
+            };
+            let from = at + (start + offset) as u64;
+            if ty > 3 || count > 4 || from % size != 0 || stride as u64 % size != 0 || stride > 2048 {
+                return None;
+            }
+            fetch.codes[register] = fetch_code(ty, count);
+            fetch.offsets[slot] = from;
+            fetch.strides[slot] = stride as u64;
+            fetch.inputs |= 1 << slot;
+        }
+        fetch.count += 1;
+    }
+    Some(fetch)
 }
 
 /// what the command buffer was last set to draw w/, draws in a row mostly share it,
@@ -267,6 +369,8 @@ struct Recorded {
     color: usize,
     depth: Option<usize>,
     pipeline: vk::Pipeline,
+    /// the pipeline takes the vertex arrays as vertex buffers
+    fetched: bool,
     viewport: vk::Viewport,
     scissor: vk::Rect2D,
     cull: vk::CullModeFlags,
@@ -1079,6 +1183,8 @@ struct PipelineKey {
     mask: u32,
     depth: bool,
     vertex: VertexStage,
+    /// for a translated program, what the hardware fetches for each input register, see fetch_code
+    fetch: [u8; INPUT_REGISTERS],
     /// the fragment shader's specialization constants, what decides its shape, the combiners, the units, lighting, the alpha test, depth
     fragment: [u32; FRAGMENT_CONSTANTS],
 }
@@ -1133,7 +1239,7 @@ fn generic_keys(shades: bool) -> Vec<PipelineKey> {
                         fragment[25] = procedural;
                         fragment[26] = lighting;
                         fragment[28] = writes;
-                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, vertex, fragment });
+                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, vertex, fetch: [0; INPUT_REGISTERS], fragment });
                     }
                 }
             }
@@ -1389,7 +1495,8 @@ fn work(
     match job {
         Job::Translate(key, program) => {
             // a panic is a bug in the translation, the interpreter can cover for it
-            let source = std::panic::catch_unwind(|| glsl::translate(&program, key.1, &key.2))
+            let fetched = FETCH_FORMATS.get().is_some();
+            let source = std::panic::catch_unwind(|| glsl::translate(&program, key.1, &key.2, fetched))
                 .unwrap_or_else(|_| Err("the translation panicked".to_owned()));
             let source = source.map(|source| if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&source) } else { source });
             let made = source.and_then(|source| Ok((glsl::compile(&source)?, source)));
@@ -1464,12 +1571,32 @@ fn compile_pipeline(
                 .offset(location * 16)
         })
         .collect();
-    // the shaded pipelines read their vertices out of a storage buffer
+    // a translated program's inputs, a binding each in the order of the registers it reads, the
+    // strides left to the draw
+    let mut fetched_bindings = Vec::new();
+    let mut fetched_attributes = Vec::new();
+    if let Some(formats) = FETCH_FORMATS.get() {
+        for (register, &code) in key.fetch.iter().enumerate().filter(|&(_, &code)| code != 0) {
+            let binding = fetched_bindings.len() as u32;
+            fetched_bindings.push(
+                vk::VertexInputBindingDescription::default().binding(binding).input_rate(vk::VertexInputRate::VERTEX),
+            );
+            fetched_attributes.push(
+                vk::VertexInputAttributeDescription::default()
+                    .location(register as u32)
+                    .binding(binding)
+                    .format(formats[code as usize]),
+            );
+        }
+    }
+    // the interpreter reads its vertices out of a storage buffer
     let vertex_input = match key.vertex {
         VertexStage::Placed => vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attributes),
-        _ => vk::PipelineVertexInputStateCreateInfo::default(),
+        _ => vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&fetched_bindings)
+            .vertex_attribute_descriptions(&fetched_attributes),
     };
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
@@ -1516,6 +1643,9 @@ fn compile_pipeline(
         vk::DynamicState::CULL_MODE,
         vk::DynamicState::PRIMITIVE_TOPOLOGY,
     ];
+    if !fetched_bindings.is_empty() {
+        dynamic_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+    }
     if dynamic.blend {
         dynamic_states.extend([
             vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
@@ -1819,6 +1949,7 @@ impl Hardware {
                 mapped: std::ptr::null_mut(),
                 incoherent: false,
             };
+            find_fetch_formats(&instance, physical);
             let depth_format = depth_format(&instance, physical).ok_or("the GPU can't draw into a depth and stencil format")?;
             if depth_format == FLOAT_DEPTH_FORMAT {
                 log::info!("depth buffers are drawn in 32-bit floats standing for the console's 24 bits");
@@ -1989,7 +2120,7 @@ impl Hardware {
             for i in 0..hardware.free.len() {
                 hardware.free[i].ring = hardware.buffer(RING_SIZE, ring_usage, false)?;
             }
-            hardware.heap = hardware.buffer(HEAP_SIZE, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+            hardware.heap = hardware.buffer(HEAP_SIZE, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?;
             hardware.begin()?;
             hardware.blank = hardware.image(
                 1,
@@ -3352,7 +3483,7 @@ impl Hardware {
             VertexStage::Placed => VertexStage::Placed,
             _ => VertexStage::Interpreted,
         };
-        let generic = PipelineKey { vertex, fragment: generic(&key.fragment), ..key };
+        let generic = PipelineKey { vertex, fetch: [0; INPUT_REGISTERS], fragment: generic(&key.fragment), ..key };
         if self.generic {
             return self.pipeline(generic);
         }
@@ -3377,7 +3508,7 @@ impl Hardware {
         }
         // meanwhile, or for good when the driver turned it down
         if let VertexStage::Translated(_) = key.vertex {
-            let interpreted = PipelineKey { vertex: VertexStage::Interpreted, ..key };
+            let interpreted = PipelineKey { vertex: VertexStage::Interpreted, fetch: [0; INPUT_REGISTERS], ..key };
             if self.waits || self.pipelines.contains_key(&interpreted) {
                 return self.pipeline(interpreted);
             }
@@ -3910,7 +4041,8 @@ impl Hardware {
         if let Some((batch, inputs, indices, were_kept)) = self.twinned_inputs.filter(|_| self.pass == Pass::Twin) {
             if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes && were_kept == kept {
                 let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), inputs, indices];
-                return Ok(ShadingStaged { ranges, index_type, kept });
+                let fetch = fetch_of(registers, &attributes, inputs.0);
+                return Ok(ShadingStaged { ranges, index_type, kept, fetch });
             }
         }
 
@@ -3970,7 +4102,8 @@ impl Hardware {
             self.twinned_inputs = Some((self.batch, (inputs, input_bytes), (indices, index_bytes), kept));
         }
         let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), (inputs, input_bytes), (indices, index_bytes)];
-        Ok(ShadingStaged { ranges, index_type, kept })
+        let fetch = fetch_of(registers, &attributes, inputs);
+        Ok(ShadingStaged { ranges, index_type, kept, fetch })
     }
 
     /// where the heap has each of a draw's arrays,
@@ -4291,15 +4424,28 @@ impl Hardware {
         // what stands in for a translated program's pipeline (the interpreter) has the program staged and bound anyway
         // what's dynamic gets set below instead of held by the pipeline
         let dynamic = self.dynamic;
+        // arrays the hardware can't read a component from go to the interpreter, which reads any
+        let fetch = shaded.and_then(|staged| staged.fetch).filter(|_| matches!(vertex, VertexStage::Translated(_)));
+        let vertex = match vertex {
+            VertexStage::Translated(_) if fetch.is_none() && FETCH_FORMATS.get().is_some() => {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| log::info!("vertex arrays the hardware can't fetch are drawn by the interpreter"));
+                VertexStage::Interpreted
+            }
+            vertex => vertex,
+        };
         let key = PipelineKey {
             blend: blend.filter(|_| !dynamic.blend),
             logic_op: logic_op.filter(|_| !dynamic.logic_op),
             mask: if dynamic.blend { 0xF } else { color_mask },
             depth: depth.is_some(),
             vertex,
+            fetch: fetch.map_or([0; INPUT_REGISTERS], |fetch| fetch.codes),
             fragment,
         };
         let pipeline = self.pipeline_for(key, translating)?;
+        // not while something else stands in for the program's own
+        let fetched = fetch.is_some() && self.pipelines.get(&key) == Some(&pipeline);
 
         self.mark(Work::Draw, false);
         if self.uploads {
@@ -4371,6 +4517,7 @@ impl Hardware {
             color,
             depth,
             pipeline,
+            fetched,
             viewport: vk::Viewport {
                 x: x * scale as f32 / self.surfaces[color].shrink as f32,
                 y: y * scale as f32 / self.surfaces[color].shrink as f32,
@@ -4558,13 +4705,29 @@ impl Hardware {
             self.draws += 1;
             self.draws_unsent += 1;
             match vertex_infos {
-                Some(infos) => match r.shaded.and_then(|staged| staged.index_type) {
+                Some(infos) => {
+                // a translated program's pipeline takes them as vertex buffers
+                if let Some(fetch) = r.shaded.and_then(|staged| staged.fetch).filter(|_| r.fetched) {
+                    let count = fetch.count as usize;
+                    let source = if r.shaded.is_some_and(|staged| staged.kept) { self.heap.buffer } else { self.ring.buffer };
+                    let mut buffers = [self.ring.buffer; INPUT_REGISTERS];
+                    for (slot, buffer) in buffers.iter_mut().enumerate().take(count) {
+                        if fetch.inputs & (1 << slot) != 0 {
+                            *buffer = source;
+                        }
+                    }
+                    if count > 0 {
+                        device.cmd_bind_vertex_buffers2(commands, 0, &buffers[..count], &fetch.offsets[..count], None, Some(&fetch.strides[..count]));
+                    }
+                }
+                match r.shaded.and_then(|staged| staged.index_type) {
                     Some(index_type) => {
                         device.cmd_bind_index_buffer(commands, self.ring.buffer, infos[3][0].offset, index_type);
                         device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
                     }
                     None => device.cmd_draw(commands, r.count, 1, 0, 0),
-                },
+                }
+                }
                 None => {
                     device.cmd_bind_vertex_buffers(commands, 0, &[self.ring.buffer], &[r.placed.0]);
                     device.cmd_bind_index_buffer(commands, self.ring.buffer, r.placed.1, vk::IndexType::UINT32);
@@ -6583,6 +6746,7 @@ mod tests {
                 cleared: None,
                 stale: None,
                 capture: None,
+                fresh: 0,
                 native: None,
                 shrink: 1,
                 screen: None,
@@ -6670,7 +6834,7 @@ mod tests {
             // is the draw lit
             fragment[26] &= 1;
             for vertex in [VertexStage::Placed, VertexStage::Interpreted] {
-                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fragment };
+                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fetch: [0; INPUT_REGISTERS], fragment };
                 // like pipeline_for asks for it
                 assert!(made.contains(&PipelineKey { fragment: generic(&key.fragment), ..key }));
             }

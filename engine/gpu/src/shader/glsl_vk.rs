@@ -42,13 +42,13 @@ const STATES: usize = 1 << 16;
 /// a program from an entry point as a GLSL vertex shader w/ shade.vert's interface,
 /// its outputs going where semantics says, the output register times four plus the component for each,
 /// or MISSING or ZERO like hardware.rs has them
-pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
+pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS], fetched: bool) -> Result<String, String> {
     let translator = Translator::new(program, entry_point)?;
     let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
     if length > LONGEST {
         return Err(format!("{length} reachable instructions, more than {LONGEST}"));
     }
-    Ok(translator.shader(semantics))
+    Ok(translator.shader(semantics, fetched))
 }
 
 /// a vertex shader in GLSL to SPIR-V for vkCreateShaderModule, or why not
@@ -137,7 +137,7 @@ impl<'a> Translator<'a> {
         self.runs.values().any(|run| matches!(run.exit, Exit::Flow(_)))
     }
 
-    fn shader(mut self, semantics: &[u32; SEMANTICS]) -> String {
+    fn shader(mut self, semantics: &[u32; SEMANTICS], fetched: bool) -> String {
         let flows = self.flows();
         let mut run = String::new();
         if flows {
@@ -148,13 +148,24 @@ impl<'a> Translator<'a> {
 
         let mut out = String::with_capacity(run.len() + 8192);
         out.push_str(HEADER);
+        if fetched {
+            for register in (0..16).filter(|register| self.read & (1 << register) != 0) {
+                let _ = writeln!(out, "layout(location = {register}) in vec4 a{register};");
+            }
+            out.push_str(FETCHED);
+        } else {
+            out.push_str(DECODE);
+        }
         if flows {
             out.push_str(BLOCKS);
         }
         out.push_str("void run() {\n");
         // the inputs the code reads, each worked out once from the arrays like the draw's attributes say
         for register in (0..16).filter(|register| self.read & (1 << register) != 0) {
-            let _ = writeln!(out, "    vec4 v{register} = input_register({register}u);");
+            let _ = match fetched {
+                true => writeln!(out, "    vec4 v{register} = input_register({register}u, a{register});"),
+                false => writeln!(out, "    vec4 v{register} = input_register({register}u);"),
+            };
         }
         out.push_str(&run);
         out.push_str("}\n\n");
@@ -707,7 +718,10 @@ vec4 uniform_at(int index) {
     return index >= 0 && index < 96 ? floats[index] : vec4(0.0);
 }
 
-uint byte_at(uint at) {
+"#;
+
+/// an input register decoded from the vertex arrays by the shader, as shade.vert does
+const DECODE: &str = r#"uint byte_at(uint at) {
     return (vertex_bytes[at >> 2u] >> ((at & 3u) * 8u)) & 0xFFu;
 }
 
@@ -754,6 +768,29 @@ vec4 input_register(uint r) {
     }
     if (count > 3u) {
         value.w = component(at + 3u * size, type);
+    }
+    return value;
+}
+
+"#;
+
+/// an input register from what the hardware fetched of its array: the components the attribute
+/// has, the others its defaults
+const FETCHED: &str = r#"vec4 input_register(uint r, vec4 fetched) {
+    uint count = attributes[r].z >> 16u;
+    vec4 value = defaults[r];
+    if (count == 0u) {
+        return value;
+    }
+    value.x = fetched.x;
+    if (count > 1u) {
+        value.y = fetched.y;
+    }
+    if (count > 2u) {
+        value.z = fetched.z;
+    }
+    if (count > 3u) {
+        value.w = fetched.w;
     }
     return value;
 }
