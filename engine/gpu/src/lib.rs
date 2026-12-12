@@ -1303,7 +1303,7 @@ impl Gpu {
         // the Vulkan renderer draws no twins
         #[cfg(feature = "vulkan")]
         {
-            hardware &= !self.resources.hardware.as_ref().is_some_and(|h| h.is_vulkan());
+            hardware &= !self.resources.hardware.as_ref().is_some_and(|h| h.is_vulkan() || !h.packs());
         }
         #[cfg(not(feature = "gles"))]
         let hardware = false;

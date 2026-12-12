@@ -445,7 +445,7 @@ fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
 /// stored in a surface's own layout as encode makes each pixel. a tiled row
 /// goes eight pixels at a time, one row of a tile, their places in it from a
 /// table.
-fn store_rows<const BPP: usize>(data: &[u8], out: &mut [u8], width: u32, height: u32, tiled: bool, rows: (u32, u32), encode: impl Fn([u8; 4]) -> [u8; BPP]) {
+pub(crate) fn store_rows<const BPP: usize>(data: &[u8], out: &mut [u8], width: u32, height: u32, tiled: bool, rows: (u32, u32), encode: impl Fn([u8; 4]) -> [u8; BPP]) {
     // x's bits spread to the even places of a tile's Morton order
     const SPREAD: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
     let width = width as usize;
@@ -4681,7 +4681,7 @@ impl Gles {
         self.tables_due = Some((id, bytes));
     }
 
-    fn triangles(triangles: &[[Screen; 3]], (width, height): (f32, f32), depth_map: DepthMap) -> Vec<u8> {
+    pub(crate) fn triangles(triangles: &[[Screen; 3]], (width, height): (f32, f32), depth_map: DepthMap) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(triangles.len() * 3 * VERTEX_SIZE);
         for v in triangles.iter().flatten() {
             let w = 1.0 / v.inv_w;

@@ -75,9 +75,9 @@ fn the_gles_pixel_shader_draws_where_gl_would() {
     for _ in 0..7 {
         for (program, expected) in [(shaded, [255u8, 127, 63, 255]), (textured, [10, 20, 30, 255])] {
             gpu.set_target(Some(color), Some(depth));
-            gpu.clear(Some([0.0; 4]), Some((1.0, 0))).unwrap();
+            gpu.clear(Some([0.0; 4]), Some((1.0, Some(0)))).unwrap();
             let textures = [Some((texture, sampler)), None, None, None, None, None];
-            gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables }).unwrap();
+            gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables, tables_id: 1 }).unwrap();
             let pixels = gpu.read_pixels(color, [0, 0, SIZE, SIZE]).unwrap();
             let at = |x: u32, y: u32| <[u8; 4]>::try_from(&pixels[((y * SIZE + x) * 4) as usize..][..4]).unwrap();
             let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
@@ -143,10 +143,102 @@ fn registers_drive_the_pixel_shader() {
         let constants = pica::constants(&r, units, &depth_map, false, writes_depth, &words, false, generic);
         let program = gpu.program(vertex, fragment, constants);
         gpu.set_target(Some(color), Some(depth));
-        gpu.clear(Some([0.0; 4]), Some((1.0, 0))).unwrap();
+        gpu.clear(Some([0.0; 4]), Some((1.0, Some(0)))).unwrap();
         let textures = [Some((texture, sampler)), None, None, None, None, None];
-        gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables }).unwrap();
+        gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables, tables_id: 1 }).unwrap();
         let pixels = gpu.read_pixels(color, [5, 5, 1, 1]).unwrap();
         assert!([200u8, 50, 10, 255].iter().zip(&pixels).all(|(a, b)| a.abs_diff(*b) <= 1), "generic {generic}: {pixels:?}");
     }
+}
+
+struct Memory(Vec<u8>);
+
+impl crate::GpuMemory for Memory {
+    fn read(&mut self, addr: u32, out: &mut [u8]) {
+        out.copy_from_slice(&self.0[addr as usize..][..out.len()]);
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) {
+        self.0[addr as usize..][..data.len()].copy_from_slice(data);
+    }
+}
+
+/// a textured triangle over a cleared buffer goes back to guest memory in the
+/// console's tiles, with its depth
+#[test]
+fn a_draw_is_written_back_to_memory() {
+    use crate::format::{morton_offset, ColorFormat};
+    use crate::raster::host::{Draw as Wanted, Geometry};
+    use crate::raster::{BoundTexture, DepthMap, Lod, Screen, Wrap};
+    use crate::registers::*;
+    const COLOR: u32 = 0x1000;
+    const DEPTH: u32 = 0x8000;
+    let shared = match SharedDevice::new() {
+        Ok(shared) => Arc::new(shared),
+        Err(error) => return eprintln!("skipped, {error}"),
+    };
+    let mut renderer = renderer::Renderer::new(shared).expect("the renderer starts");
+    let mut memory = Memory(vec![0; 0x20000]);
+    let mut r = vec![0u32; 0x300];
+    // stage 0 passes on texture 0, the rest what came before
+    r[0x0C0] = 0x0003_0003;
+    for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+        r[stage] = 0x000F_000F;
+    }
+    r[REG_COLOR_BUFFER_WRITE] = 0xF;
+    // depth test always passes and writes, all colors written
+    r[REG_DEPTH_COLOR_MASK] = 0x1F00 | 0x11;
+    r[REG_DEPTH_STENCIL_WRITE] = 3;
+    r[REG_LOGIC_OP] = 3;
+    let texture = BoundTexture {
+        texels: Arc::from(vec![[10u8, 20, 30, 255]; 64]),
+        packed: None,
+        replacement: None,
+        drawn: None,
+        linear: false,
+        wrap_s: Wrap::Repeat,
+        wrap_t: Wrap::Repeat,
+        width: 8,
+        height: 8,
+        border: [0.0; 4],
+        levels: 1,
+        lod: Lod { bias: 0, min: 0, max: 0, linear: false, between: false },
+    };
+    let textures = [Some(texture), None, None];
+    let vertex = |x: f32, y: f32| Screen { x, y, z: 0.0, inv_w: 1.0, color_over_w: [1.0; 4].into(), texcoords_over_w: [[0.5; 2]; 3], quaternion_over_w: [0.0; 4].into(), view_over_w: [0.0; 4].into() };
+    // the window's lower left half of a 16x16 buffer
+    let triangles = [[vertex(0.0, 0.0), vertex(16.0, 0.0), vertex(0.0, 16.0)]];
+    let (tables, proctex, fog) = (Default::default(), Default::default(), Default::default());
+    let draw = Wanted {
+        registers: &r,
+        target: COLOR,
+        format: ColorFormat::Rgba8,
+        width: 16,
+        height: 16,
+        scissor: [0, 0, 16, 16],
+        depth: Some((DEPTH, 4)),
+        depth_map: DepthMap { scale: 0.0, offset: 0.5, w_buffer: false },
+        geometry: Geometry::Triangles(&triangles),
+        textures: &textures,
+        lighting: None,
+        tables: &tables,
+        proctex: false,
+        proctex_tables: &proctex,
+        fog: false,
+        fog_table: &fog,
+        fragment_state: 0,
+        stand_in: false,
+        skippable: false,
+        small: true,
+    };
+    // memory holds a colour of its own where nothing draws
+    memory.0[COLOR as usize..COLOR as usize + 1024].fill(0x77);
+    renderer.draw(&mut memory, &draw).unwrap();
+    renderer.flush(&mut memory).unwrap();
+    // memory's first row is the window's top
+    let color = |x: u32, y: u32| <[u8; 4]>::try_from(&memory.0[(COLOR + morton_offset(x, y, 16, 4)) as usize..][..4]).unwrap();
+    assert_eq!(color(1, 14), [255, 30, 20, 10], "inside, stored as ABGR");
+    assert_eq!(color(14, 1), [0x77; 4], "outside, as it was");
+    let depth = |x: u32, y: u32| u32::from_le_bytes(memory.0[(DEPTH + morton_offset(x, y, 16, 4)) as usize..][..4].try_into().unwrap());
+    assert!(depth(1, 14).abs_diff(0x7F_FFFF) <= 2, "{:x}", depth(1, 14));
+    assert_eq!(depth(14, 1), 0);
 }

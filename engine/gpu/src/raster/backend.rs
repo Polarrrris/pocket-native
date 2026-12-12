@@ -3,6 +3,7 @@
 //! a device that cannot run it falls back to OpenGL ES.
 
 use super::host::{Draw, Fetched, FetchedArray, Geometry, Input, Transfer};
+use super::vk2::renderer as vk2;
 use super::{gles, vulkan, DrawnTexture};
 use crate::format::ColorFormat;
 use crate::shader::glsl::SEMANTICS;
@@ -48,6 +49,15 @@ pub(crate) const PARTIAL_TILES: usize = 3;
 pub(crate) enum Backend {
     Gles(gles::Gles),
     Vulkan(Box<Vk>),
+    /// the Vulkan renderer being rewritten after the GLES one, ZAKURO_VK2=1
+    Vk2(Box<Vk2>),
+}
+
+pub(crate) struct Vk2 {
+    renderer: vk2::Renderer,
+    /// shows the screens, from guest memory
+    panel: gles::Gles,
+    name: String,
 }
 
 pub(crate) struct Vk {
@@ -184,8 +194,18 @@ macro_rules! both {
                 let $hardware = &mut vk.hardware;
                 $call
             }
+            Backend::Vk2(vk) => {
+                let $hardware = &mut vk.renderer;
+                $call
+            }
         }
     };
+}
+
+fn rewritten() -> Result<Box<Vk2>, String> {
+    let renderer = vk2::Renderer::new(Arc::new(vulkan::own_device()?))?;
+    let panel = gles::Gles::new()?;
+    Ok(Box::new(Vk2 { renderer, panel, name: "Vulkan (rewrite)".to_owned() }))
 }
 
 fn vulkan() -> Result<Box<Vk>, String> {
@@ -199,6 +219,12 @@ fn vulkan() -> Result<Box<Vk>, String> {
 
 impl Backend {
     pub(crate) fn new() -> Result<Backend, String> {
+        if std::env::var_os("ZAKURO_VK2").is_some_and(|value| value != "0") {
+            match rewritten() {
+                Ok(vk) => return Ok(Backend::Vk2(vk)),
+                Err(error) => log::error!("no rewritten Vulkan renderer, {error}"),
+            }
+        }
         if std::env::var_os("ZAKURO_VULKAN").is_some_and(|value| value != "0") {
             match vulkan() {
                 Ok(vk) => return Ok(Backend::Vulkan(vk)),
@@ -216,6 +242,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.name(),
             Backend::Vulkan(vk) => &vk.name,
+            Backend::Vk2(vk) => &vk.name,
         }
     }
 
@@ -224,6 +251,7 @@ impl Backend {
             Backend::Gles(hardware) => hardware.shades(),
             // the draws it fetched arrays for
             Backend::Vulkan(_) => true,
+            Backend::Vk2(_) => false,
         }
     }
 
@@ -231,13 +259,20 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.fetches(),
             Backend::Vulkan(_) => true,
+            Backend::Vk2(_) => false,
         }
+    }
+
+    /// whether textures may come packed rather than decoded.
+    pub(crate) fn packs(&self) -> bool {
+        !matches!(self, Backend::Vk2(_))
     }
 
     pub(crate) fn scale(&self) -> u32 {
         match self {
             Backend::Gles(hardware) => hardware.scale(),
             Backend::Vulkan(vk) => vk.hardware.scale(),
+            Backend::Vk2(_) => 1,
         }
     }
 
@@ -245,6 +280,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.set_scale(scale),
             Backend::Vulkan(vk) => vk.hardware.set_scale(scale.round().max(1.0) as u32) as f32,
+            Backend::Vk2(_) => 1.0,
         }
     }
 
@@ -252,6 +288,8 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.holds(texture),
             Backend::Vulkan(vk) => vk.hardware.holds(texture),
+            // drawn textures are read from memory for now
+            Backend::Vk2(_) => false,
         }
     }
 
@@ -259,6 +297,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.texture_copy(memory, input, output, size, input_line, output_line),
             Backend::Vulkan(vk) => { vk.hardware.why = "texture copy"; &mut vk.hardware }.texture_copy(memory, &vulkan::TileCopy { input, output, size, input_line, output_line }),
+            Backend::Vk2(_) => Ok(false),
         }
     }
 
@@ -282,12 +321,15 @@ impl Backend {
                     output_format: t.output_format,
                 },
             ),
+            // on the CPU for now
+            Backend::Vk2(_) => Ok(false),
         }
     }
 
     pub(crate) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
         let vk = match self {
             Backend::Gles(hardware) => return hardware.draw(memory, draw),
+            Backend::Vk2(vk) => return vk.renderer.draw(memory, draw),
             Backend::Vulkan(vk) => vk,
         };
         let vk = &mut **vk;
@@ -347,7 +389,7 @@ impl Backend {
     pub(crate) fn fill_only(&mut self, addr: u32, len: u32, pattern: &[u8]) -> Result<bool, String> {
         match self {
             Backend::Gles(hardware) => hardware.fill_only(addr, len, pattern),
-            Backend::Vulkan(_) => Ok(false),
+            Backend::Vulkan(_) | Backend::Vk2(_) => Ok(false),
         }
     }
 
@@ -355,6 +397,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.prepare_read(memory, addr, len, texture),
             Backend::Vulkan(vk) => { vk.hardware.why = "texture read"; &mut vk.hardware }.prepare_read(memory, addr, len),
+            Backend::Vk2(vk) => vk.renderer.sync(memory, addr, len),
         }
     }
 
@@ -366,6 +409,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.before_overwrite(memory, addr, len),
             Backend::Vulkan(vk) => { vk.hardware.why = "before overwrite"; &mut vk.hardware }.sync(memory, addr, len),
+            Backend::Vk2(vk) => vk.renderer.sync(memory, addr, len),
         }
     }
 
@@ -381,14 +425,14 @@ impl Backend {
     pub(crate) fn can_mirror(&self, first: [(u32, u32); 2], other: [(u32, u32); 2]) -> bool {
         match self {
             Backend::Gles(hardware) => hardware.can_mirror(first, other),
-            Backend::Vulkan(_) => false,
+            Backend::Vulkan(_) | Backend::Vk2(_) => false,
         }
     }
 
     pub(crate) fn mirror(&mut self, first: [(u32, u32); 2], other: [(u32, u32); 2]) -> Result<(), String> {
         match self {
             Backend::Gles(hardware) => hardware.mirror(first, other),
-            Backend::Vulkan(_) => Ok(()),
+            Backend::Vulkan(_) | Backend::Vk2(_) => Ok(()),
         }
     }
 
@@ -401,6 +445,7 @@ impl Backend {
     pub(crate) fn present(&mut self, mut shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
         let vk = match self {
             Backend::Gles(hardware) => return hardware.present(shown, cursor, overlays, smooth, interpolate, frames),
+            Backend::Vk2(vk) => return vk.panel.present(shown, cursor, overlays, smooth, false, frames),
             Backend::Vulkan(vk) => vk,
         };
         let scale = vk.hardware.scale();
@@ -432,6 +477,7 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.stop(),
             Backend::Vulkan(vk) => vk.panel.stop(),
+            Backend::Vk2(vk) => vk.panel.stop(),
         }
     }
 }

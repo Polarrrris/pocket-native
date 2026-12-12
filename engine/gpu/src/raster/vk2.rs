@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod pica;
+pub(crate) mod renderer;
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +103,8 @@ pub(crate) struct Draw<'a> {
     pub(crate) textures: [Option<(TextureId, vk::Sampler)>; UNITS],
     pub(crate) uniforms: &'a [u8],
     pub(crate) tables: &'a [u8],
+    /// what tells these tables from others: the same are put up once a frame
+    pub(crate) tables_id: u64,
 }
 
 struct Texture {
@@ -166,6 +169,10 @@ pub(crate) struct Gpu {
     /// the set written last and what it holds, reused while a draw's textures
     /// stay the same, its blocks moving by their dynamic offsets
     set: Option<([Option<(TextureId, vk::Sampler)>; UNITS], u64, u64, vk::DescriptorSet)>,
+    /// sets taken from the frame's pool
+    sets_used: u32,
+    /// the tables last put in the frame's ring, and where
+    tables_at: Option<(u64, u64)>,
 }
 
 /// the stages and accesses that use an image in a layout
@@ -230,6 +237,8 @@ impl Gpu {
                 target: (None, None),
                 rendering: false,
                 set: None,
+                sets_used: 0,
+                tables_at: None,
             };
             for commands in commands {
                 let fence = gpu.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(failed("create a fence"))?;
@@ -298,6 +307,8 @@ impl Gpu {
                 self.destroy(texture);
             }
             self.set = None;
+            self.sets_used = 0;
+            self.tables_at = None;
             self.recording = true;
         }
         Ok(self.frames[self.frame].commands)
@@ -424,6 +435,19 @@ impl Gpu {
 
     /// writes a rectangle, x, y, width and height, of a texture.
     pub(crate) fn upload(&mut self, id: TextureId, rect: [u32; 4], bytes: &[u8]) -> Result<(), String> {
+        let aspect = self.textures.get(&id).ok_or("no such texture")?.aspect;
+        self.write(id, aspect, rect, bytes)
+    }
+
+    /// writes rows of a depth and stencil texture, the depth as 24 bits
+    pub(crate) fn upload_depth(&mut self, id: TextureId, rect: [u32; 4], depth: &[u32], stencil: &[u8]) -> Result<(), String> {
+        let float = self.depth_format == vk::Format::D32_SFLOAT_S8_UINT;
+        let depth: Vec<u8> = depth.iter().flat_map(|&d| if float { (d as f32 / 0xFF_FFFF as f32).to_le_bytes() } else { d.to_le_bytes() }).collect();
+        self.write(id, vk::ImageAspectFlags::DEPTH, rect, &depth)?;
+        self.write(id, vk::ImageAspectFlags::STENCIL, rect, stencil)
+    }
+
+    fn write(&mut self, id: TextureId, aspect: vk::ImageAspectFlags, rect: [u32; 4], bytes: &[u8]) -> Result<(), String> {
         self.room(bytes.len() as u64 + 16)?;
         self.end_pass();
         self.transition(id, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
@@ -431,7 +455,7 @@ impl Gpu {
         let texture = &self.textures[&id];
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(at)
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(texture.aspect).layer_count(1))
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
             .image_offset(vk::Offset3D { x: rect[0] as i32, y: rect[1] as i32, z: 0 })
             .image_extent(vk::Extent3D { width: rect[2], height: rect[3], depth: 1 })];
         let frame = &self.frames[self.frame];
@@ -442,7 +466,26 @@ impl Gpu {
 
     /// reads a colour texture's rectangle back, waiting on the GPU.
     pub(crate) fn read_pixels(&mut self, id: TextureId, rect: [u32; 4]) -> Result<Vec<u8>, String> {
-        let len = (rect[2] * rect[3] * 4) as u64;
+        self.read(id, vk::ImageAspectFlags::COLOR, rect, 4)
+    }
+
+    /// reads a depth and stencil texture back: the depth as 24 bits, and the
+    /// stencil.
+    pub(crate) fn read_depth(&mut self, id: TextureId, rect: [u32; 4]) -> Result<(Vec<u32>, Vec<u8>), String> {
+        let float = self.depth_format == vk::Format::D32_SFLOAT_S8_UINT;
+        let depth = self.read(id, vk::ImageAspectFlags::DEPTH, rect, 4)?;
+        let depth = depth
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| if float { (f32::from_le_bytes(b).clamp(0.0, 1.0) * 0xFF_FFFF as f32).round() as u32 } else { u32::from_le_bytes(b) & 0xFF_FFFF })
+            .collect();
+        let stencil = self.read(id, vk::ImageAspectFlags::STENCIL, rect, 1)?;
+        Ok((depth, stencil))
+    }
+
+    fn read(&mut self, id: TextureId, aspect: vk::ImageAspectFlags, rect: [u32; 4], bytes_each: u32) -> Result<Vec<u8>, String> {
+        let len = (rect[2] * rect[3] * bytes_each) as u64;
         self.room(len + 16)?;
         self.end_pass();
         self.transition(id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
@@ -452,12 +495,12 @@ impl Gpu {
         let texture = &self.textures[&id];
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(at)
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
             .image_offset(vk::Offset3D { x: rect[0] as i32, y: rect[1] as i32, z: 0 })
             .image_extent(vk::Extent3D { width: rect[2], height: rect[3], depth: 1 })];
         let frame = &self.frames[self.frame];
         let commands = frame.commands;
-        // SAFETY: as in upload, with the write made visible to the host
+        // SAFETY: as in write, with the write made visible to the host
         unsafe {
             self.device.cmd_copy_image_to_buffer(commands, texture.image, texture.layout, frame.ring.buffer, &region);
             let barrier = [vk::MemoryBarrier2::default()
@@ -513,17 +556,21 @@ impl Gpu {
     }
 
     /// clears a rectangle of the whole target, or the whole of it.
-    pub(crate) fn clear(&mut self, color: Option<[f32; 4]>, depth: Option<(f32, u32)>) -> Result<(), String> {
+    pub(crate) fn clear(&mut self, color: Option<[f32; 4]>, depth: Option<(f32, Option<u32>)>) -> Result<(), String> {
         let extent = self.begin_pass()?;
         let mut attachments = Vec::with_capacity(2);
         if let Some(float32) = color {
             attachments.push(vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: vk::ClearColorValue { float32 } } });
         }
         if let Some((depth, stencil)) = depth {
+            let mut aspect_mask = vk::ImageAspectFlags::DEPTH;
+            if stencil.is_some() {
+                aspect_mask |= vk::ImageAspectFlags::STENCIL;
+            }
             attachments.push(vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                aspect_mask,
                 color_attachment: 0,
-                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } },
+                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: stencil.unwrap_or(0) } },
             });
         }
         let rects = [vk::ClearRect { rect: extent.into(), base_array_layer: 0, layer_count: 1 }];
@@ -711,12 +758,16 @@ impl Gpu {
         writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(TABLES_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&buffers[1]));
         // SAFETY: a set nothing has used yet
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        self.sets_used += 1;
         self.set = Some((textures, uniforms, tables, set));
         Ok(set)
     }
 
     pub(crate) fn draw(&mut self, draw: &Draw) -> Result<(), String> {
         let len: usize = draw.arrays.iter().map(|(_, bytes)| bytes.len() + 16).sum::<usize>() + draw.indices.map_or(0, |i| i.len() * 2) + draw.uniforms.len() + draw.tables.len();
+        if self.sets_used + 1 >= SETS_A_FRAME {
+            self.flush()?;
+        }
         self.room(len as u64 + self.uniform_alignment + self.storage_alignment + 32)?;
         let nearest = self.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
         for (id, _) in draw.textures.into_iter().flatten() {
@@ -744,7 +795,14 @@ impl Gpu {
             self.push(&bytes, 4)
         });
         let uniforms = self.push(draw.uniforms, self.uniform_alignment);
-        let tables = self.push(draw.tables, self.storage_alignment);
+        let tables = match self.tables_at {
+            Some((id, at)) if id == draw.tables_id => at,
+            _ => {
+                let at = self.push(draw.tables, self.storage_alignment);
+                self.tables_at = Some((draw.tables_id, at));
+                at
+            }
+        };
         let set = self.descriptors(draw.textures, draw.uniforms.len() as u64, draw.tables.len() as u64, nearest)?;
 
         let state = draw.state;

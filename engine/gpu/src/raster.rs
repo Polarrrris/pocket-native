@@ -2549,7 +2549,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let packs = resources.hardware.is_some();
     // Vulkan only ETC1's blocks, see PACKS_ETC1_ONLY
     #[cfg(feature = "vulkan")]
-    let packs = resources.hardware.is_some();
+    let packs = resources.hardware.as_ref().is_some_and(|hardware| hardware.packs());
     #[cfg(not(feature = "gles"))]
     let packs = false;
     #[cfg(feature = "gles")]
