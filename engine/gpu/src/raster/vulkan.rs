@@ -84,7 +84,7 @@ const HEAP_SIZE: u64 = 32 << 20;
 /// the plain-math speed-up, like the GLES renderer's: a vertex program multiplying
 /// as the GPU does rather than working out the PICA's 0 times infinity = 0 for every
 /// product, what makes infinities held at the largest finite float instead
-fn plain_multiplies(source: &str) -> String {
+pub(crate) fn plain_multiplies(source: &str) -> String {
     const LARGEST: &str = "-3.4028235e38, 3.4028235e38";
     source
         .replace(
@@ -351,16 +351,16 @@ impl Merging {
 const NO_ARRAY: u8 = 17;
 
 /// an attribute's format as a number from 1, the PICA's type and how many components
-fn fetch_code(ty: u32, count: u32) -> u8 {
+pub(crate) fn fetch_code(ty: u32, count: u32) -> u8 {
     (ty * 4 + count) as u8
 }
 
 /// the format for each fetch_code, set when the GPU turns out to fetch them all
-static FETCH_FORMATS: std::sync::OnceLock<[vk::Format; 18]> = std::sync::OnceLock::new();
+pub(crate) static FETCH_FORMATS: std::sync::OnceLock<[vk::Format; 18]> = std::sync::OnceLock::new();
 
 /// looks up whether the GPU fetches every format the PICA's arrays come in, ZAKURO_HW_VERTEX=0
 /// has the shader decode them like before. A format of three the GPU lacks is read as four
-fn find_fetch_formats(instance: &ash::Instance, physical: vk::PhysicalDevice) {
+pub(crate) fn find_fetch_formats(instance: &ash::Instance, physical: vk::PhysicalDevice) {
     use vk::Format as F;
     if std::env::var("ZAKURO_HW_VERTEX").is_ok_and(|v| v == "0") {
         log::info!("switch: vertex shaders decode their inputs, ZAKURO_HW_VERTEX");

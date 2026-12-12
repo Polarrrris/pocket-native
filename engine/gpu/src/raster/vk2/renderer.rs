@@ -1,9 +1,10 @@
 //! the renderer behind the rasterizer, after the GLES one: the console's
 //! buffers as surfaces kept against guest memory, its textures, transfers,
-//! copies, the screens and draws. the CPU still shades the vertices.
+//! copies, the screens and draws.
 
 use super::pica::{self, Units};
-use super::{Array, Draw as Call, Gpu, ProgramId, State, TextureId, CONSTANTS, UNITS};
+use super::shade::{self, Shaders, Vertices};
+use super::{Array, Blob, Draw as Call, Gpu, ProgramId, State, TextureId, CONSTANTS, UNITS};
 use crate::device::SharedDevice;
 use crate::format::{morton_offset, ColorFormat};
 use crate::raster::gles::{crop, format_index, pixel_offset, same, store_rows, Gles};
@@ -109,6 +110,9 @@ struct Slot {
 #[derive(Default)]
 struct Counts {
     draws: u32,
+    /// of them, the CPU placed, and how often the GPU could not shade one
+    placed: u32,
+    refused: u32,
     transfers: u32,
     copies: u32,
     /// transfers and texture copies left to the CPU, and the last one
@@ -128,7 +132,8 @@ pub(crate) struct Renderer {
     reinterpreter: vk::ShaderModule,
     copier: vk::ShaderModule,
     turner: vk::ShaderModule,
-    programs: HashMap<[u32; CONSTANTS], ProgramId>,
+    programs: HashMap<(vk::ShaderModule, [u32; CONSTANTS]), ProgramId>,
+    shaders: Shaders,
     surfaces: Vec<Surface>,
     textures: HashMap<usize, Cached>,
     /// the copies drawn textures are sampled through, what each was made
@@ -153,7 +158,9 @@ pub(crate) struct Renderer {
 impl Renderer {
     pub(crate) fn new(shared: Arc<SharedDevice>) -> Result<Renderer, String> {
         let logic_ops = shared.logic_ops;
-        let mut gpu = Gpu::new(shared)?;
+        let shaders = Shaders::new(&shared)?;
+        let cache = std::env::var_os("ZAKURO_DATA").map(|data| std::path::PathBuf::from(data).join("vk2-pipelines.bin"));
+        let mut gpu = Gpu::new(shared, cache)?;
         let vertex = gpu.module(VERTEX)?;
         let fragment = [gpu.module(FRAGMENT)?, gpu.module(FRAGMENT_DEPTH)?];
         let transfer = gpu.module(include_bytes!("../../../shaders/vk2/transfer.frag.spv"))?;
@@ -173,6 +180,7 @@ impl Renderer {
             copier,
             turner,
             programs: HashMap::new(),
+            shaders,
             surfaces: Vec::new(),
             textures: HashMap::new(),
             copies: HashMap::new(),
@@ -527,13 +535,27 @@ impl Renderer {
     }
 
     pub(crate) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
-        let Geometry::Triangles(triangles) = draw.geometry else { return Err("only triangles the CPU placed so far".to_owned()) };
         let [left, bottom, right, top] = draw.scissor;
         let (left, bottom) = (left.max(0), bottom.max(0));
         let (right, top) = (right.min(draw.width as i32), top.min(draw.height as i32));
-        if triangles.is_empty() || right <= left || top <= bottom {
+        let empty = match draw.geometry {
+            Geometry::Triangles(triangles) => triangles.is_empty(),
+            Geometry::Shaded(shading) => shading.indices.is_empty(),
+        };
+        if empty || right <= left || top <= bottom {
             return Ok(());
         }
+        // whether the GPU can shade it comes first, the CPU does it otherwise
+        let vertices = match draw.geometry {
+            Geometry::Shaded(shading) => {
+                let made = self.shaders.vertices(&mut self.gpu, shading, draw.depth_map);
+                if made.is_err() {
+                    self.counts.refused += 1;
+                }
+                Some(made?)
+            }
+            Geometry::Triangles(_) => None,
+        };
         let rows = ((draw.height as i32 - top) as u32, (draw.height as i32 - bottom) as u32);
         let height = self.taller(draw.target, Kind::Color(draw.format), draw.width, draw.height);
         let height = match draw.depth {
@@ -584,15 +606,34 @@ impl Renderer {
         self.counts.draws += 1;
         let r = draw.registers;
         let depth_map = draw.depth_map;
-        let (writes_depth, depth_range) = pica::depth_range(&depth_map, false);
-        pica::uniforms(r, units, &depth_map, false, draw.lighting, &mut self.words);
-        let constants = pica::constants(r, units, &depth_map, false, writes_depth, &self.words, draw.lighting.is_some(), false);
-        let program = match self.programs.get(&constants) {
+        let shaded = vertices.is_some();
+        let (writes_depth, depth_range) = pica::depth_range(&depth_map, shaded);
+        pica::uniforms(r, units, &depth_map, shaded, draw.lighting, &mut self.words);
+        let constants = pica::constants(r, units, &depth_map, shaded, writes_depth, &self.words, draw.lighting.is_some(), false);
+        let vertex = vertices.as_ref().map_or(self.vertex, |v| v.module);
+        let program = match self.programs.get(&(vertex, constants)) {
             Some(&program) => program,
             None => {
-                let program = self.gpu.program(self.vertex, self.fragment[writes_depth as usize], constants);
-                self.programs.insert(constants, program);
+                let program = self.gpu.program(vertex, self.fragment[writes_depth as usize], constants);
+                self.programs.insert((vertex, constants), program);
                 program
+            }
+        };
+        // where clip space goes: what the CPU placed covers the target, what
+        // the GPU shades the console's viewport, turned over by a negative
+        // height for a buffer upside down
+        let flip = shaded && crate::raster::upside_down(r);
+        let (viewport, cull) = match draw.geometry {
+            Geometry::Triangles(_) => ([0.0, raise as f32, draw.width as f32, draw.height as f32], vk::CullModeFlags::NONE),
+            Geometry::Shaded(shading) => {
+                let (x, y, width, height) = shading.viewport;
+                let (y, height) = if flip { (draw.height as f32 - y, -height) } else { (y, height) };
+                let cull = match (shading.cull, flip) {
+                    (0, _) => vk::CullModeFlags::NONE,
+                    (1, false) | (2.., true) => vk::CullModeFlags::FRONT,
+                    _ => vk::CullModeFlags::BACK,
+                };
+                ([x, y + raise as f32, width, height], cull)
             }
         };
         let stencil = draw.depth.is_some_and(|(_, bytes)| bytes == 4);
@@ -604,10 +645,10 @@ impl Renderer {
             blend_constants: output.blend_constants,
             depth: output.depth,
             stencil: output.stencil,
-            cull: vk::CullModeFlags::NONE,
+            cull,
             front_ccw: true,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-            viewport: [0.0, raise as f32, draw.width as f32, draw.height as f32],
+            viewport,
             scissor: [left, bottom + raise, right - left, top - bottom],
             depth_range,
         };
@@ -620,21 +661,45 @@ impl Renderer {
             }
         }
 
-        let vertices = Gles::triangles(triangles, (draw.width as f32, draw.height as f32), depth_map);
-        let layout = Array { stride: 96, attributes: (0..6).map(|i| (i, vk::Format::R32G32B32A32_SFLOAT, i * 16)).collect() };
         let uniforms: Vec<u8> = self.words.iter().flat_map(|word| word.to_le_bytes()).collect();
         self.gpu.set_target(Some(self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture));
-        self.gpu.draw(&Call {
-            program,
-            state: &state,
-            arrays: &[(layout, &vertices)],
-            indices: None,
-            count: (triangles.len() * 3) as u32,
-            textures,
-            uniforms: &uniforms,
-            tables: &self.tables,
-            tables_id: self.tables_id,
-        })
+        match (draw.geometry, &vertices) {
+            (Geometry::Shaded(shading), Some(made)) => {
+                let (indices, kind) = shade::indices(shading.indices);
+                self.gpu.draw(&Call {
+                    program,
+                    state: &state,
+                    blobs: &made.blobs(),
+                    arrays: &made.arrays,
+                    indices: Some((&indices, kind)),
+                    count: shading.indices.len() as u32,
+                    textures,
+                    uniforms: &uniforms,
+                    tables: &self.tables,
+                    tables_id: self.tables_id,
+                    shading: &made.block,
+                })
+            }
+            (Geometry::Triangles(triangles), _) => {
+                let placed = Gles::triangles(triangles, (draw.width as f32, draw.height as f32), depth_map);
+                let layout = Array { stride: 96, attributes: (0..6).map(|i| (i, vk::Format::R32G32B32A32_SFLOAT, i * 16)).collect() };
+                self.counts.placed += 1;
+                self.gpu.draw(&Call {
+                    program,
+                    state: &state,
+                    blobs: &[Blob::Bytes(&placed)],
+                    arrays: &[(layout, 0, 0)],
+                    indices: None,
+                    count: (triangles.len() * 3) as u32,
+                    textures,
+                    uniforms: &uniforms,
+                    tables: &self.tables,
+                    tables_id: self.tables_id,
+                    shading: &[],
+                })
+            }
+            _ => Err("a draw without its vertices".to_owned()),
+        }
     }
 
     /// a picture one transfer or a draw left, as the rows of another surface:
@@ -1152,13 +1217,16 @@ impl Renderer {
         if seconds < 5.0 {
             return Ok(());
         }
+        self.gpu.save_cache();
         let (waited, waits) = std::mem::take(&mut self.gpu.waited);
         let mut written: Vec<_> = self.counts.written.drain().collect();
         written.sort_by_key(|&(_, (_, time))| std::cmp::Reverse(time));
         let written: Vec<String> = written.iter().map(|(why, (times, time))| format!("{why} {:.0}% x{times}", time.as_secs_f64() / seconds * 100.0)).collect();
         log::info!(
-            "vk2 in {seconds:.1} s: {} draws, {} transfers and {} copies on the GPU, {} left to the CPU; waited for the GPU {:.0}% x{waits}; written back: {}; {} surfaces {}",
+            "vk2 in {seconds:.1} s: {} draws ({} placed by the CPU, {} refused), {} transfers and {} copies on the GPU, {} left to the CPU; waited for the GPU {:.0}% x{waits}; written back: {}; {} surfaces {}",
             self.counts.draws,
+            self.counts.placed,
+            self.counts.refused,
             self.counts.transfers,
             self.counts.copies,
             self.counts.left,

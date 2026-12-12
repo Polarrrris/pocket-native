@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod pica;
+mod shade;
 pub(crate) mod renderer;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,13 @@ pub(crate) const UNITS: usize = 6;
 const SAMPLER_BINDINGS: [u32; UNITS] = [0, 1, 2, 5, 6, 7];
 const UNIFORM_BINDING: u32 = 3;
 const TABLES_BINDING: u32 = 4;
+/// the translated vertex shaders' block: glsl_vk has it at 6, which here is a
+/// sampler's
+const SHADING_BINDING: u32 = 8;
+pub(crate) const SHADING_WORDS: usize = 96 * 4 + 4 * 4 + 4 + 24 + 4 + 4 + 16 * 4 + 16 * 4;
+const SHADING_SIZE: u64 = SHADING_WORDS as u64 * 4;
+/// vertex arrays that stay the same go once into this and stay
+const HEAP_SIZE: u64 = 48 << 20;
 
 pub(crate) const COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
@@ -97,18 +105,37 @@ pub(crate) struct State {
     pub(crate) depth_range: (f32, f32),
 }
 
+/// bytes a draw's vertex bindings read: put up with the draw, or, unchanging,
+/// kept on the GPU under the address they are held at.
+pub(crate) enum Blob<'a> {
+    Bytes(&'a [u8]),
+    Kept(&'a Arc<[u8]>),
+}
+
+impl Blob<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Blob::Bytes(bytes) => bytes,
+            Blob::Kept(bytes) => bytes,
+        }
+    }
+}
+
 pub(crate) struct Draw<'a> {
     pub(crate) program: ProgramId,
     pub(crate) state: &'a State,
-    /// each array's layout and bytes
-    pub(crate) arrays: &'a [(Array, &'a [u8])],
-    pub(crate) indices: Option<&'a [u16]>,
+    pub(crate) blobs: &'a [Blob<'a>],
+    /// each vertex binding's layout, the blob it reads and from which byte
+    pub(crate) arrays: &'a [(Array, usize, u64)],
+    pub(crate) indices: Option<(&'a [u8], vk::IndexType)>,
     pub(crate) count: u32,
     pub(crate) textures: [Option<(TextureId, vk::Sampler)>; UNITS],
     pub(crate) uniforms: &'a [u8],
     pub(crate) tables: &'a [u8],
     /// what tells these tables from others: the same are put up once a frame
     pub(crate) tables_id: u64,
+    /// the vertex shader's block, empty for vertices already placed
+    pub(crate) shading: &'a [u8],
 }
 
 struct Texture {
@@ -196,6 +223,12 @@ pub(crate) struct Gpu {
     pass_vertex: vk::ShaderModule,
     passes: HashMap<(vk::ShaderModule, vk::Format), vk::Pipeline>,
     readbacks: Vec<Readback>,
+    heap: Ring,
+    /// what the heap holds, by address, with the bytes so it is not reused
+    kept: HashMap<usize, (u64, Arc<[u8]>)>,
+    cache_path: Option<std::path::PathBuf>,
+    /// pipelines made since the cache was last saved
+    unsaved: u32,
     /// time spent waiting for the GPU and how often, since last asked
     pub(crate) waited: (std::time::Duration, u32),
 }
@@ -214,7 +247,7 @@ fn usage_of(layout: vk::ImageLayout) -> (vk::PipelineStageFlags2, vk::AccessFlag
 }
 
 impl Gpu {
-    pub(crate) fn new(shared: Arc<SharedDevice>) -> Result<Gpu, String> {
+    pub(crate) fn new(shared: Arc<SharedDevice>, cache_path: Option<std::path::PathBuf>) -> Result<Gpu, String> {
         let (instance, device, physical) = (shared.instance.clone(), shared.device.clone(), shared.physical);
         // SAFETY: everything is made from the live device, with create infos
         // that outlive their calls
@@ -228,13 +261,21 @@ impl Gpu {
             let bindings: Vec<_> = SAMPLER_BINDINGS
                 .iter()
                 .map(|&binding| (binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER))
-                .chain([(UNIFORM_BINDING, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC), (TABLES_BINDING, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)])
-                .map(|(binding, kind)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT))
+                .chain([(UNIFORM_BINDING, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC), (TABLES_BINDING, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC), (SHADING_BINDING, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)])
+                .map(|(binding, kind)| {
+                    let stage = if binding == SHADING_BINDING { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::FRAGMENT };
+                    vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(stage)
+                })
                 .collect();
             let set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(failed("create a set layout"))?;
             let set_layouts = [set_layout];
             let layout = device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts), None).map_err(failed("create a pipeline layout"))?;
-            let cache = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).map_err(failed("create a pipeline cache"))?;
+            // the driver checks the data is for this GPU
+            let saved = cache_path.as_ref().and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
+            let cache = device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&saved), None)
+                .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
+                .map_err(failed("create a pipeline cache"))?;
             let commands = device
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(FRAMES as u32))
                 .map_err(failed("allocate command buffers"))?;
@@ -270,9 +311,14 @@ impl Gpu {
                 pass_vertex: vk::ShaderModule::null(),
                 passes: HashMap::new(),
                 readbacks: Vec::new(),
+                heap: Ring { buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), mapped: std::ptr::null_mut(), used: 0 },
+                kept: HashMap::new(),
+                cache_path,
+                unsaved: 0,
                 waited: Default::default(),
             };
             let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            gpu.heap = gpu.ring(HEAP_SIZE)?;
             gpu.pass_set_layout = gpu.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(failed("create a set layout"))?;
             let set_layouts = [gpu.pass_set_layout];
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::FRAGMENT, offset: 0, size: PASS_WORDS as u32 * 4 }];
@@ -280,11 +326,11 @@ impl Gpu {
             gpu.pass_vertex = gpu.module(include_bytes!("../../shaders/vk2/full.vert.spv"))?;
             for commands in commands {
                 let fence = gpu.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(failed("create a fence"))?;
-                let ring = gpu.ring()?;
+                let ring = gpu.ring(RING_SIZE)?;
                 let sizes = [
                     vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(SETS_A_FRAME * UNITS as u32),
                     vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(SETS_A_FRAME),
-                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(SETS_A_FRAME),
+                    vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(SETS_A_FRAME * 2),
                 ];
                 let sets = gpu
                     .device
@@ -306,11 +352,11 @@ impl Gpu {
         unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind), None) }.map_err(failed("allocate memory"))
     }
 
-    fn ring(&self) -> Result<Ring, String> {
+    fn ring(&self, size: u64) -> Result<Ring, String> {
         use vk::BufferUsageFlags as U;
         // SAFETY: the buffer is bound to memory of its own, mapped for good
         unsafe {
-            let info = vk::BufferCreateInfo::default().size(RING_SIZE).usage(U::VERTEX_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST);
+            let info = vk::BufferCreateInfo::default().size(size).usage(U::VERTEX_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST);
             let buffer = self.device.create_buffer(&info, None).map_err(failed("create a buffer"))?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
             use vk::MemoryPropertyFlags as M;
@@ -677,8 +723,12 @@ impl Gpu {
 
     pub(crate) fn module(&mut self, spirv: &[u8]) -> Result<vk::ShaderModule, String> {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).map_err(|e| e.to_string())?;
+        self.module_words(&words)
+    }
+
+    pub(crate) fn module_words(&mut self, words: &[u32]) -> Result<vk::ShaderModule, String> {
         // SAFETY: SPIR-V built from our shaders
-        let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.map_err(failed("create a shader module"))?;
+        let module = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }.map_err(failed("create a shader module"))?;
         self.modules.push(module);
         Ok(module)
     }
@@ -769,6 +819,7 @@ impl Gpu {
             .push_next(&mut rendering)];
         // SAFETY: everything the create info points at lives until here
         let pipeline = unsafe { self.device.create_graphics_pipelines(self.cache, &info, None) }.map_err(|(_, e)| format!("could not create a pipeline, {e}"))?[0];
+        self.unsaved += 1;
         self.pipelines.insert(key.clone(), pipeline);
         Ok(pipeline)
     }
@@ -793,6 +844,7 @@ impl Gpu {
         let buffers = [
             [vk::DescriptorBufferInfo { buffer: frame.ring.buffer, offset: 0, range: uniforms }],
             [vk::DescriptorBufferInfo { buffer: frame.ring.buffer, offset: 0, range: tables }],
+            [vk::DescriptorBufferInfo { buffer: frame.ring.buffer, offset: 0, range: SHADING_SIZE }],
         ];
         let mut writes: Vec<_> = SAMPLER_BINDINGS
             .iter()
@@ -801,6 +853,7 @@ impl Gpu {
             .collect();
         writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(UNIFORM_BINDING).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&buffers[0]));
         writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(TABLES_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&buffers[1]));
+        writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(SHADING_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&buffers[2]));
         // SAFETY: a set nothing has used yet
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         self.sets_used += 1;
@@ -808,12 +861,56 @@ impl Gpu {
         Ok(set)
     }
 
+    /// makes room in the heap for what a draw keeps there and it lacks,
+    /// starting over once it is full.
+    fn heap_room(&mut self, draw: &Draw) -> Result<(), String> {
+        let wanted: u64 = draw
+            .blobs
+            .iter()
+            .filter_map(|blob| match blob {
+                Blob::Kept(bytes) if !self.kept.contains_key(&(bytes.as_ptr() as usize)) => Some(bytes.len() as u64 + 32),
+                _ => None,
+            })
+            .sum();
+        if self.heap.used + wanted > HEAP_SIZE {
+            self.flush()?;
+            // SAFETY: nothing reads the heap once the GPU is idle
+            unsafe { self.device.device_wait_idle() }.map_err(failed("wait for the GPU"))?;
+            self.kept.clear();
+            self.heap.used = 0;
+            if wanted > HEAP_SIZE {
+                return Err(format!("{wanted} bytes do not fit the heap"));
+            }
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, bytes: &Arc<[u8]>) -> u64 {
+        let heap = &mut self.heap;
+        self.kept
+            .entry(bytes.as_ptr() as usize)
+            .or_insert_with(|| {
+                let at = heap.used.next_multiple_of(16);
+                // SAFETY: within the mapped buffer, as heap_room() checked
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), heap.mapped.add(at as usize), bytes.len()) };
+                // and room for a value read a component past the end
+                heap.used = at + bytes.len() as u64 + 16;
+                (at, bytes.clone())
+            })
+            .0
+    }
+
     pub(crate) fn draw(&mut self, draw: &Draw) -> Result<(), String> {
-        let len: usize = draw.arrays.iter().map(|(_, bytes)| bytes.len() + 16).sum::<usize>() + draw.indices.map_or(0, |i| i.len() * 2) + draw.uniforms.len() + draw.tables.len();
+        let len: usize = draw.blobs.iter().map(|blob| if let Blob::Bytes(bytes) = blob { bytes.len() + 32 } else { 0 }).sum::<usize>()
+            + draw.indices.map_or(0, |(i, _)| i.len())
+            + draw.uniforms.len()
+            + draw.tables.len()
+            + draw.shading.len();
         if self.sets_used + 1 >= SETS_A_FRAME || self.draws >= DRAWS_A_SUBMIT {
             self.flush()?;
         }
-        self.room(len as u64 + self.uniform_alignment + self.storage_alignment + 32)?;
+        self.heap_room(draw)?;
+        self.room(len as u64 + self.uniform_alignment + 2 * self.storage_alignment + 64)?;
         let nearest = self.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
         for (id, _) in draw.textures.into_iter().flatten() {
             if self.target.0 == Some(id) || self.target.1 == Some(id) {
@@ -825,7 +922,7 @@ impl Gpu {
         let (color, depth) = self.target;
         let key = PipelineKey {
             program: draw.program,
-            arrays: draw.arrays.iter().map(|(layout, _)| layout.clone()).collect(),
+            arrays: draw.arrays.iter().map(|(layout, _, _)| layout.clone()).collect(),
             blend: draw.state.blend,
             logic_op: draw.state.logic_op,
             color_mask: draw.state.color_mask,
@@ -834,11 +931,21 @@ impl Gpu {
         };
         let pipeline = self.pipeline(&key)?;
         self.begin_pass()?;
-        let vertices: Vec<u64> = draw.arrays.iter().map(|(_, bytes)| self.push(bytes, 16)).collect();
-        let indices = draw.indices.map(|indices| {
-            let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            self.push(&bytes, 4)
-        });
+        // each blob's place: in the heap or with this frame
+        let blobs: Vec<(bool, u64)> = draw
+            .blobs
+            .iter()
+            .map(|blob| match blob {
+                Blob::Bytes(_) => {
+                    let at = self.push(blob.bytes(), 16);
+                    self.frames[self.frame].ring.used += 16;
+                    (false, at)
+                }
+                Blob::Kept(bytes) => (true, self.keep(bytes)),
+            })
+            .collect();
+        let indices = draw.indices.map(|(bytes, kind)| (self.push(bytes, 4), kind));
+        let shading = if draw.shading.is_empty() { 0 } else { self.push(draw.shading, self.storage_alignment) };
         let uniforms = self.push(draw.uniforms, self.uniform_alignment);
         let tables = match self.tables_at {
             Some((id, at)) if id == draw.tables_id => at,
@@ -877,13 +984,15 @@ impl Gpu {
             device.cmd_set_stencil_compare_mask(commands, both, stencil.compare_mask);
             device.cmd_set_stencil_write_mask(commands, both, stencil.write_mask);
             device.cmd_set_stencil_reference(commands, both, stencil.reference);
-            for (i, &at) in vertices.iter().enumerate() {
-                device.cmd_bind_vertex_buffers(commands, i as u32, &[frame.ring.buffer], &[at]);
+            for (i, &(_, blob, offset)) in draw.arrays.iter().enumerate() {
+                let (heap, at) = blobs[blob];
+                let buffer = if heap { self.heap.buffer } else { frame.ring.buffer };
+                device.cmd_bind_vertex_buffers(commands, i as u32, &[buffer], &[at + offset]);
             }
-            device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[set], &[uniforms as u32, tables as u32]);
+            device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[set], &[uniforms as u32, tables as u32, shading as u32]);
             match indices {
-                Some(at) => {
-                    device.cmd_bind_index_buffer(commands, frame.ring.buffer, at, vk::IndexType::UINT16);
+                Some((at, kind)) => {
+                    device.cmd_bind_index_buffer(commands, frame.ring.buffer, at, kind);
                     device.cmd_draw_indexed(commands, draw.count, 1, 0, 0, 0);
                 }
                 None => device.cmd_draw(commands, draw.count, 1, 0, 0),
@@ -894,6 +1003,23 @@ impl Gpu {
 }
 
 impl Gpu {
+    /// writes the pipeline cache to disk if pipelines were made since.
+    pub(crate) fn save_cache(&mut self) {
+        let Some(path) = self.cache_path.clone() else { return };
+        if self.unsaved == 0 {
+            return;
+        }
+        self.unsaved = 0;
+        // SAFETY: the cache is the live device's
+        let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.cache) }) else { return };
+        std::thread::spawn(move || {
+            let beside = path.with_extension("tmp");
+            if let Err(error) = std::fs::write(&beside, data).and_then(|()| std::fs::rename(&beside, &path)) {
+                log::warn!("could not keep the pipeline cache, {error}");
+            }
+        });
+    }
+
     pub(crate) fn size(&self, id: TextureId) -> (u32, u32) {
         self.textures.get(&id).map_or((0, 0), |t| (t.width, t.height))
     }
@@ -1095,6 +1221,9 @@ impl Drop for Gpu {
                 self.device.destroy_buffer(frame.ring.buffer, None);
                 self.device.free_memory(frame.ring.memory, None);
             }
+            self.save_cache();
+            self.device.destroy_buffer(self.heap.buffer, None);
+            self.device.free_memory(self.heap.memory, None);
             for readback in std::mem::take(&mut self.readbacks) {
                 self.device.destroy_buffer(readback.buffer, None);
                 self.device.free_memory(readback.memory, None);

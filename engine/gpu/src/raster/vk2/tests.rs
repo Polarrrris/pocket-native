@@ -56,7 +56,7 @@ fn the_gles_pixel_shader_draws_where_gl_would() {
         Ok(shared) => Arc::new(shared),
         Err(error) => return eprintln!("skipped, {error}"),
     };
-    let mut gpu = Gpu::new(shared).expect("the layer starts");
+    let mut gpu = Gpu::new(shared, None).expect("the layer starts");
     let color = gpu.create_texture(SIZE, SIZE, COLOR_FORMAT).unwrap();
     let depth = gpu.create_texture(SIZE, SIZE, gpu.depth_format).unwrap();
     let texture = gpu.create_texture(4, 4, COLOR_FORMAT).unwrap();
@@ -69,7 +69,7 @@ fn the_gles_pixel_shader_draws_where_gl_would() {
     let (uniforms, tables) = (vec![0u8; 440 * 4], vec![0u8; 64 << 10]);
     let sampler = gpu.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE).unwrap();
     let data = vertices();
-    let arrays = [(layout(), data.as_slice())];
+    let (arrays, blobs) = ([(layout(), 0, 0)], [Blob::Bytes(&data)]);
     let state = state();
     // enough frames to go round them all
     for _ in 0..7 {
@@ -77,7 +77,7 @@ fn the_gles_pixel_shader_draws_where_gl_would() {
             gpu.set_target(Some(color), Some(depth));
             gpu.clear(Some([0.0; 4]), Some((1.0, Some(0)))).unwrap();
             let textures = [Some((texture, sampler)), None, None, None, None, None];
-            gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables, tables_id: 1 }).unwrap();
+            gpu.draw(&Draw { program, state: &state, blobs: &blobs, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables, tables_id: 1, shading: &[] }).unwrap();
             let pixels = gpu.read_pixels(color, [0, 0, SIZE, SIZE]).unwrap();
             let at = |x: u32, y: u32| <[u8; 4]>::try_from(&pixels[((y * SIZE + x) * 4) as usize..][..4]).unwrap();
             let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
@@ -101,7 +101,7 @@ fn registers_drive_the_pixel_shader() {
         Err(error) => return eprintln!("skipped, {error}"),
     };
     let logic_ops = shared.logic_ops;
-    let mut gpu = Gpu::new(shared).expect("the layer starts");
+    let mut gpu = Gpu::new(shared, None).expect("the layer starts");
     let mut r = vec![0u32; 0x300];
     // stage 0 multiplies texture 0 by the vertex colour
     r[0x0C0] = 0x0003_0003;
@@ -136,7 +136,7 @@ fn registers_drive_the_pixel_shader() {
     let tables = vec![0u8; 64 << 10];
     let sampler = gpu.sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::SamplerAddressMode::CLAMP_TO_EDGE).unwrap();
     let data = vertices();
-    let arrays = [(layout(), data.as_slice())];
+    let (arrays, blobs) = ([(layout(), 0, 0)], [Blob::Bytes(&data)]);
     let state = State { blend: out.blend, logic_op: out.logic_op, color_mask: out.color_mask, depth: out.depth, stencil: out.stencil, depth_range, ..state() };
     // the specialised program and the generic one draw the same
     for generic in [false, true] {
@@ -145,7 +145,7 @@ fn registers_drive_the_pixel_shader() {
         gpu.set_target(Some(color), Some(depth));
         gpu.clear(Some([0.0; 4]), Some((1.0, Some(0)))).unwrap();
         let textures = [Some((texture, sampler)), None, None, None, None, None];
-        gpu.draw(&Draw { program, state: &state, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables, tables_id: 1 }).unwrap();
+        gpu.draw(&Draw { program, state: &state, blobs: &blobs, arrays: &arrays, indices: None, count: 6, textures, uniforms: &uniforms, tables: &tables, tables_id: 1, shading: &[] }).unwrap();
         let pixels = gpu.read_pixels(color, [5, 5, 1, 1]).unwrap();
         assert!([200u8, 50, 10, 255].iter().zip(&pixels).all(|(a, b)| a.abs_diff(*b) <= 1), "generic {generic}: {pixels:?}");
     }
@@ -303,4 +303,101 @@ fn a_draw_is_written_back_to_memory() {
     let depth = |x: u32, y: u32| u32::from_le_bytes(memory.0[(DEPTH + morton_offset(x, y, 16, 4)) as usize..][..4].try_into().unwrap());
     assert!(depth(1, 14).abs_diff(0x7F_FFFF) <= 2, "{:x}", depth(1, 14));
     assert_eq!(depth(14, 1), 0);
+}
+
+/// a game's vertex program over fetched arrays, translated and run by the GPU
+#[test]
+fn the_gpu_shades_fetched_vertices() {
+    use crate::format::{morton_offset, ColorFormat};
+    use crate::raster::host::{Draw as Wanted, Fetched, FetchedArray, Geometry, Input, Shading, MISSING};
+    use crate::raster::DepthMap;
+    use crate::registers::*;
+    use crate::shader::ShaderUnit;
+    const COLOR: u32 = 0x1000;
+    let shared = match SharedDevice::new() {
+        Ok(shared) => Arc::new(shared),
+        Err(error) => return eprintln!("skipped, {error}"),
+    };
+    let mut renderer = renderer::Renderer::new(shared).expect("the renderer starts");
+    let mut memory = Memory(vec![0; 0x20000]);
+    let mut r = vec![0u32; 0x300];
+    // every stage passes on what came before, the first the vertex colour
+    for stage in [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+        r[stage] = if stage == 0x0C0 { 0 } else { 0x000F_000F };
+    }
+    r[REG_COLOR_BUFFER_WRITE] = 0xF;
+    r[REG_DEPTH_COLOR_MASK] = 0x0F00;
+    r[REG_LOGIC_OP] = 3;
+
+    // mov o0, v0; mov o1, v1; end
+    let mut unit = ShaderUnit::new();
+    let mov = |output: u32, input: u32| (0x13 << 26) | (output << 21) | (input << 12);
+    unit.upload_programs(&[mov(0, 0), mov(1, 1), 0x22 << 26]);
+    unit.upload_descriptor(0xF | (0x1B << 5));
+    unit.prepare();
+
+    let mut bytes = Vec::new();
+    for [x, y] in [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]] {
+        for value in [x, y, -0.5] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[1, 0, 1, 1]);
+    }
+    let mut inputs = [Input::Constant([0.0, 0.0, 0.0, 1.0].into()); crate::shader::INPUT_REGISTERS];
+    inputs[0] = Input::Array { array: 0, offset: 0, ty: 3, count: 3 };
+    inputs[1] = Input::Array { array: 0, offset: 12, ty: 1, count: 4 };
+    let mut semantics = [MISSING; 24];
+    for i in 0..4 {
+        semantics[i] = i as u32;
+        semantics[4 + i] = 4 + i as u32;
+    }
+    let (tables, proctex, fog) = (Default::default(), Default::default(), Default::default());
+    let textures = [None, None, None];
+    let fetched = |changed| Fetched { arrays: vec![FetchedArray { bytes: Arc::from(bytes.clone()), stride: 16, changed }], inputs, first: 0 };
+    // a counter clockwise triangle: cull 1 drops it, cull 2 keeps it
+    for (cull, changed, drawn) in [(0, true, true), (1, false, false), (2, false, true)] {
+        let fetched = fetched(changed);
+        let shading = Shading { unit: &unit, inputs: &[], indices: &[0, 1, 2], semantics, viewport: (0.0, 0.0, 16.0, 16.0), cull, fetched: Some(&fetched), prepared: None };
+        let draw = Wanted {
+            registers: &r,
+            target: COLOR,
+            format: ColorFormat::Rgba8,
+            width: 16,
+            height: 16,
+            scissor: [0, 0, 16, 16],
+            depth: None,
+            depth_map: DepthMap { scale: -1.0, offset: 0.0, w_buffer: false },
+            geometry: Geometry::Shaded(&shading),
+            textures: &textures,
+            lighting: None,
+            tables: &tables,
+            proctex: false,
+            proctex_tables: &proctex,
+            fog: false,
+            fog_table: &fog,
+            fragment_state: 0,
+            stand_in: false,
+            skippable: false,
+            small: false,
+        };
+        renderer.sync(&mut memory, COLOR, 1024).unwrap();
+        renderer.flush(&mut memory).unwrap();
+        memory.0[COLOR as usize..][..1024].fill(0x77);
+        let started = std::time::Instant::now();
+        loop {
+            match renderer.draw(&mut memory, &draw) {
+                Ok(()) => break,
+                Err(error) => assert!(started.elapsed().as_secs() < 10, "{error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        renderer.sync(&mut memory, COLOR, 1024).unwrap();
+        renderer.flush(&mut memory).unwrap();
+        let pixel = <[u8; 4]>::try_from(&memory.0[(COLOR + morton_offset(3, 3, 16, 4)) as usize..][..4]).unwrap();
+        // the console's bytes run alpha, blue, green, red: red and blue on
+        match drawn {
+            true => assert_eq!(pixel, [255, 255, 0, 255], "cull {cull}"),
+            false => assert_ne!(pixel, [255, 255, 0, 255], "cull {cull}"),
+        }
+    }
 }

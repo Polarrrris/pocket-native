@@ -236,7 +236,7 @@ impl Backend {
     }
 
     pub(crate) fn is_vulkan(&self) -> bool {
-        matches!(self, Backend::Vulkan(_))
+        matches!(self, Backend::Vulkan(_) | Backend::Vk2(_))
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -251,16 +251,14 @@ impl Backend {
         match self {
             Backend::Gles(hardware) => hardware.shades(),
             // the draws it fetched arrays for
-            Backend::Vulkan(_) => true,
-            Backend::Vk2(_) => false,
+            Backend::Vulkan(_) | Backend::Vk2(_) => true,
         }
     }
 
     pub(crate) fn fetches(&self) -> bool {
         match self {
             Backend::Gles(hardware) => hardware.fetches(),
-            Backend::Vulkan(_) => true,
-            Backend::Vk2(_) => false,
+            Backend::Vulkan(_) | Backend::Vk2(_) => true,
         }
     }
 
