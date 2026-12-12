@@ -48,6 +48,7 @@ use crate::GpuMemory;
 use hasher::{QuickMap, QuickSet};
 
 mod hasher;
+mod sets;
 
 const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/vk/shade.vert.spv");
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster.vert.spv");
@@ -1418,7 +1419,6 @@ fn compile_pipeline(
     // depth comes from the fragment shader, what the CPU sends it was clipped already, what the GPU shades has z clipped to 0..w
     // the images run bottom up, so a triangle wound counterclockwise w/ y up is wound clockwise to Vulkan, which culls per draw
     let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(key.vertex == VertexStage::Placed)
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::CLOCKWISE)
@@ -1501,7 +1501,7 @@ pub struct Hardware {
     /// does the presenter share the device and show screens straight from the images the GPU turns them upright into
     direct: bool,
     device: ash::Device,
-    push: ash::khr::push_descriptor::Device,
+    sets: sets::Sets,
     queue: vk::Queue,
     memory_types: vk::PhysicalDeviceMemoryProperties,
     uniform_alignment: u64,
@@ -1665,7 +1665,6 @@ impl Hardware {
         // safe bc the physical device came from this instance
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let push = ash::khr::push_descriptor::Device::new(&instance, &device);
 
         // safe bc everything below is made from the device just created, w/ create infos that live as long as each call
         unsafe {
@@ -1711,7 +1710,6 @@ impl Hardware {
             let set_layout = device
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default()
-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
                         .bindings(&bindings),
                     None,
                 )
@@ -1770,7 +1768,7 @@ impl Hardware {
                 _shared: shared,
                 direct,
                 device,
-                push,
+                sets: Default::default(),
                 queue,
                 memory_types,
                 uniform_alignment: properties.limits.min_uniform_buffer_offset_alignment.max(16),
@@ -1885,6 +1883,7 @@ impl Hardware {
                 pipeline_cache,
                 kept_pipelines,
             };
+            hardware.sets.register(layout, set_layout);
             let ring_usage = vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -4100,11 +4099,14 @@ impl Hardware {
         }
         let mut writes = [vk::WriteDescriptorSet::default(); BINDINGS];
         let mut count = 0;
-        for (binding, (key, pushed)) in bound.into_iter().zip(self.pushed.iter_mut()).enumerate() {
-            if key.is_none() || key == *pushed {
+        let changed = bound.iter().zip(&self.pushed).any(|(key, pushed)| key.is_some() && key != pushed);
+        if changed {
+            self.pushed = bound;
+        }
+        for (binding, key) in bound.into_iter().enumerate() {
+            if !changed || key.is_none() {
                 continue;
             }
-            *pushed = key;
             let write = vk::WriteDescriptorSet::default().dst_binding(binding as u32);
             writes[count] = match (binding, &vertex_infos) {
                 (0..=2, _) => write.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image_infos[binding]),
@@ -4193,7 +4195,9 @@ impl Hardware {
                 }
             }
             if !writes.is_empty() {
-                self.push.cmd_push_descriptor_set(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, writes);
+                if let Err(error) = self.sets.bind(device, commands, vk::PipelineBindPoint::GRAPHICS, self.layout, writes) {
+                    log::error!("no descriptor set for a draw, {error}");
+                }
             }
             self.draws += 1;
             match vertex_infos {
@@ -4554,7 +4558,9 @@ impl Hardware {
         // safe bc we're recording, outside rendering, on images in the general layout made for storage
         unsafe {
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            if let Err(error) = self.sets.bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes) {
+                log::error!("no descriptor set for a compute pass, {error}");
+            }
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
@@ -4802,7 +4808,9 @@ impl Hardware {
             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
             self.barrier();
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            if let Err(error) = self.sets.bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes) {
+                log::error!("no descriptor set for a compute pass, {error}");
+            }
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, texture_width.div_ceil(8), texture_height.div_ceil(8), 1);
@@ -4890,7 +4898,9 @@ impl Hardware {
         // the host only reads it once this batch is done
         unsafe {
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            if let Err(error) = self.sets.bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes) {
+                log::error!("no descriptor set for a compute pass, {error}");
+            }
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
@@ -4951,7 +4961,9 @@ impl Hardware {
         // the presenter only reads the target in a later submission, behind a barrier of its own
         unsafe {
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            if let Err(error) = self.sets.bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes) {
+                log::error!("no descriptor set for a compute pass, {error}");
+            }
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
@@ -5189,7 +5201,7 @@ impl Hardware {
     }
 
     /// a compute pipeline running spirv, w/ a pushed descriptor per binding and push constants of push bytes
-    fn compute(&self, spirv: &[u8], bindings: &[vk::DescriptorType], push: u32) -> Result<Compute, String> {
+    fn compute(&mut self, spirv: &[u8], bindings: &[vk::DescriptorType], push: u32) -> Result<Compute, String> {
         // safe bc it's plain object creation on our device, w/ create infos that live as long as each call
         unsafe {
             let words = ash::util::read_spv(&mut Cursor::new(spirv)).map_err(|e| e.to_string())?;
@@ -5212,7 +5224,6 @@ impl Hardware {
                 .device
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default()
-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
                         .bindings(&bindings),
                     None,
                 )
@@ -5235,6 +5246,7 @@ impl Hardware {
                 .device
                 .create_compute_pipelines(self.pipeline_cache, &[info], None)
                 .map_err(|(_, error)| format!("could not create a pipeline, {error}"))?[0];
+            self.sets.register(layout, set_layout);
             Ok(Compute { shader, set_layout, layout, pipeline })
         }
     }
@@ -5428,6 +5440,7 @@ impl Hardware {
                 .reset_command_buffer(frame.commands, vk::CommandBufferResetFlags::empty())
                 .map_err(vk_error("reset a command buffer"))?;
         }
+        self.sets.reset(&self.device, frame.commands);
         let batch = frame.pending.take();
         self.add_times(frame.commands)?;
         self.free.push(frame);
@@ -5755,6 +5768,7 @@ impl Drop for Hardware {
                 self.device.destroy_shader_module(module, None);
             }
             self.device.destroy_pipeline_layout(self.layout, None);
+            self.sets.destroy(&self.device);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_fence(self.fence, None);
             for frame in self.free.iter().chain(&self.in_flight) {
@@ -5866,11 +5880,9 @@ fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> bool {
             instance.enumerate_device_extension_properties(device).unwrap_or_default(),
         )
     };
-    let push = extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::push_descriptor::NAME));
-    properties.api_version >= vk::API_VERSION_1_3
-        && features.depth_clamp == vk::TRUE
-        && depth_format(instance, device).is_some()
-        && push
+    let _ = (features, extensions);
+    log::info!("Vulkan {}.{} on the GPU", vk::api_version_major(properties.api_version), vk::api_version_minor(properties.api_version));
+    properties.api_version >= vk::API_VERSION_1_3 && depth_format(instance, device).is_some()
 }
 
 /// the format a GPU draws depth buffers into, DEPTH_FORMAT (the console's 24 bits) or where it can't, FLOAT_DEPTH_FORMAT
@@ -5908,7 +5920,7 @@ pub(crate) fn render_device(
 ) -> Result<SharedDevice, String> {
     let priorities = [1.0];
     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-    let mut extensions = vec![ash::khr::push_descriptor::NAME.as_ptr()];
+    let mut extensions: Vec<*const std::ffi::c_char> = Vec::new();
     extensions.extend_from_slice(extra);
     extensions.extend(crate::instance::portability_subset(instance, physical).map(std::ffi::CStr::as_ptr));
     // safe bc the physical device came from this instance
@@ -5930,7 +5942,6 @@ pub(crate) fn render_device(
     // what the GPU shades counted along w/ its times
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
     let features = vk::PhysicalDeviceFeatures::default()
-        .depth_clamp(true)
         .logic_op(logic_ops)
         .pipeline_statistics_query(statistics);
     // the cache control, to make a pipeline only when the disk cache has it, every Vulkan 1.3 device does
@@ -6027,7 +6038,7 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
         }
     }
     best.map(|(_, device, family)| (device, family))
-        .ok_or_else(|| "no GPU with Vulkan 1.3, push descriptors and a D24S8 depth format".to_owned())
+        .ok_or_else(|| "no GPU with Vulkan 1.3 and a depth format".to_owned())
 }
 
 #[cfg(test)]
