@@ -77,6 +77,9 @@ uniform int source_row;
 uniform int source_column;
 uniform int target_row;
 uniform int source_height;
+// width and height of the picture when it is written turned upright for the
+// panel, else zero
+uniform ivec2 turned;
 
 uint expand(uint value, uint bits) {
     return (value << (8u - bits)) | (value >> (2u * bits - 8u));
@@ -98,7 +101,11 @@ uvec4 quantize(uvec4 c, int format) {
 }
 
 void main() {
-    ivec2 at = ivec2(int(gl_FragCoord.x), output_height - 1 - target_row - int(gl_FragCoord.y));
+    ivec2 to = ivec2(gl_FragCoord.xy);
+    if (turned.x != 0) {
+        to = ivec2(turned.x - 1 - to.y, turned.y - 1 - to.x);
+    }
+    ivec2 at = ivec2(to.x, output_height - 1 - target_row - to.y);
     uvec4 sum = uvec4(0u);
     for (int dy = 0; dy < scale.y; dy++) {
         for (int dx = 0; dx < scale.x; dx++) {

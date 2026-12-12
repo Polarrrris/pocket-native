@@ -139,9 +139,9 @@ struct Fine {
     at: u64,
     /// its pixels for each of the buffer's, across and down.
     factor: (u32, u32),
+    /// turned upright, as the panel takes it.
     texture: glow::Texture,
     framebuffer: glow::Framebuffer,
-    upright: Option<(glow::Texture, glow::Framebuffer)>,
 }
 
 /// what the CPU moved between surfaces and memory: by buffer, way and cause,
@@ -2462,8 +2462,7 @@ impl Gles {
             let s = &self.surfaces[i];
             textures.push(s.texture);
             let fine = s.fine.map(|fine| (fine.texture, fine.framebuffer));
-            let fine_upright = s.fine.and_then(|fine| fine.upright);
-            for (texture, framebuffer) in [s.upright, s.packed, fine, fine_upright].into_iter().flatten() {
+            for (texture, framebuffer) in [s.upright, s.packed, fine].into_iter().flatten() {
                 textures.push(texture);
                 framebuffers.push(framebuffer);
             }
@@ -2958,7 +2957,8 @@ impl Gles {
         let fine = match shrunk {
             true => {
                 let worker = self.worker.clone();
-                let size = (t.output_width * t.scale.0, t.output_height * t.scale.1);
+                // turned: the buffer's height across
+                let size = (t.output_height * t.scale.1, t.output_width * t.scale.0);
                 Some(worker.run(|| self.fine(target, t.scale, size))?)
             }
             false => None,
@@ -2993,7 +2993,11 @@ impl Gles {
                 pair("scale", 1, 1);
                 pair("size", t.copy.0 * t.scale.0, t.copy.1 * t.scale.1);
                 int("output_height", t.output_height as i32 * down);
-                full_draw(&gl, framebuffer, [0, (t.output_height - t.copy.1) as i32 * down, t.copy.0 as i32 * across, t.copy.1 as i32 * down], source_texture);
+                pair("turned", t.output_width * t.scale.0, t.output_height * t.scale.1);
+                // the copy's rows are the picture's left, its columns the
+                // picture's last rows
+                full_draw(&gl, framebuffer, [0, (t.output_width - t.copy.0) as i32 * across, t.copy.1 as i32 * down, t.copy.0 as i32 * across], source_texture);
+                pair("turned", 0, 0);
             }
         });
         // up to a row of tiles past the copy, which a drawing's rows round to
@@ -3187,7 +3191,6 @@ impl Gles {
             return Ok(None);
         }
         // the screen's clear only, the others wait for their draws
-        let source = fine.map_or(self.surfaces[index].texture, |fine| fine.texture);
         flush_clears(Some(self.surfaces[index].texture));
         self.current()?;
         let program = match self.upright {
@@ -3200,7 +3203,7 @@ impl Gles {
         };
         let (up_width, up_height) = (cut.size.1, cut.size.0);
         // the source's pixels for each of the picture's, in quarters
-        let quarters = if drawn || fine.is_some() { 4 } else { self.quarters };
+        let quarters = if drawn { 4 } else { self.quarters };
         disturb();
         let gl = &self.gl;
         let surface = &mut self.surfaces[index];
@@ -3208,31 +3211,29 @@ impl Gles {
         // SAFETY: the context is current, the upright texture is made the
         // size the dispatch and the read cover
         unsafe {
-            let held = match &surface.fine {
-                Some(kept) if fine.is_some() => kept.upright,
-                _ => surface.upright,
-            };
-            let (texture, framebuffer) = match held {
-                Some(made) => made,
-                None => {
-                    let texture = gl.create_texture()?;
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, up_width as i32, up_height as i32);
-                    let framebuffer = gl.create_framebuffer()?;
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-                    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-                    match &mut surface.fine {
-                        Some(kept) if fine.is_some() => kept.upright = Some((texture, framebuffer)),
-                        _ => surface.upright = Some((texture, framebuffer)),
+            if let Some(fine) = fine {
+                // written upright by its transfer, only read back
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fine.framebuffer));
+            } else {
+                let (texture, framebuffer) = match surface.upright {
+                    Some(made) => made,
+                    None => {
+                        let texture = gl.create_texture()?;
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, up_width as i32, up_height as i32);
+                        let framebuffer = gl.create_framebuffer()?;
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+                        surface.upright = Some((texture, framebuffer));
+                        (texture, framebuffer)
                     }
-                    (texture, framebuffer)
-                }
-            };
-            gl.use_program(Some(program));
-            gl.uniform_2_i32(gl.get_uniform_location(program, "size").as_ref(), up_width as i32, up_height as i32);
-            gl.uniform_1_i32(gl.get_uniform_location(program, "quarters").as_ref(), quarters as i32);
-            let _ = texture;
-            full_draw(gl, framebuffer, [0, 0, up_width as i32, up_height as i32], source);
+                };
+                gl.use_program(Some(program));
+                gl.uniform_2_i32(gl.get_uniform_location(program, "size").as_ref(), up_width as i32, up_height as i32);
+                gl.uniform_1_i32(gl.get_uniform_location(program, "quarters").as_ref(), quarters as i32);
+                let _ = texture;
+                full_draw(gl, framebuffer, [0, 0, up_width as i32, up_height as i32], surface.texture);
+            }
         }
         // the picture asked for the time before, this one still being drawn
         // SAFETY: the upright framebuffer is bound
@@ -3256,10 +3257,8 @@ impl Gles {
         // SAFETY: the context is current
         let (texture, framebuffer) = unsafe {
             if let Some(old) = self.surfaces[index].fine.take() {
-                for (texture, framebuffer) in [Some((old.texture, old.framebuffer)), old.upright].into_iter().flatten() {
-                    gl.delete_framebuffer(framebuffer);
-                    gl.delete_texture(texture);
-                }
+                gl.delete_framebuffer(old.framebuffer);
+                gl.delete_texture(old.texture);
             }
             let texture = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -3272,7 +3271,7 @@ impl Gles {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             (texture, framebuffer)
         };
-        self.surfaces[index].fine = Some(Fine { at: 0, factor, texture, framebuffer, upright: None });
+        self.surfaces[index].fine = Some(Fine { at: 0, factor, texture, framebuffer });
         Ok(framebuffer)
     }
 
@@ -5419,12 +5418,12 @@ mod tests {
         let (input, output, width, height) = (0x1000u32, 0x10000u32, 32u32, 32u32);
         let format = ColorFormat::Rgba8;
         let mut memory = Flat(vec![0; 0x20000]);
-        // black and grey in turns across, which averaging would make one
+        // blocks of 2x2, each its own colour, which shrinking keeps: the
+        // picture before it is then the shrunk one with each pixel doubled
         for y in 0..height * 2 {
             for x in 0..width * 2 {
                 let at = (input + pixel_offset(true, x, y, width * 2, 4) as u32) as usize;
-                let level = if x % 2 == 0 { 0 } else { 200 };
-                memory.0[at..at + 4].copy_from_slice(&[255, level, level, level]);
+                memory.0[at..at + 4].copy_from_slice(&[255, 7, (y / 2 * 8) as u8, (x / 2 * 8) as u8]);
             }
         }
         let index = gles.surface_rows(&mut memory, input, (width * 2, height * 2), Kind::Color(format), true, None).unwrap();
@@ -5447,10 +5446,19 @@ mod tests {
         };
         assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
         let screen = gles.screen(output, (width, height), width, format, &memory.0[output as usize..(output + width * height * 4) as usize]).unwrap();
+        // some rows and columns of it, as a screen may start a few in
+        let screen = ScreenRef { rows: (8, 16), columns: 24, ..screen };
         let (image, across, down) = (0..4).find_map(|_| gles.shown(screen).unwrap()).expect("a picture");
-        assert_eq!((across, down, image.len()), (64, 64, 64 * 64 * 4));
-        let levels: std::collections::BTreeSet<u8> = image.chunks(4).map(|pixel| pixel[0]).collect();
-        assert_eq!(levels.into_iter().collect::<Vec<_>>(), [0, 200]);
+        assert_eq!((across, down, image.len()), (32, 48, 32 * 48 * 4));
+        // the shrunk buffer's own picture, turned by the other shader
+        let index = gles.surfaces.iter().position(|s| s.addr == output).unwrap();
+        (gles.surfaces[index].fine, gles.surfaces[index].picture) = (None, None);
+        let (small, ..) = (0..4).find_map(|_| gles.shown(screen).unwrap()).expect("a picture");
+        for y in 0..48 {
+            for x in 0..32 {
+                assert_eq!(image[(y * 32 + x) * 4..][..4], small[(y / 2 * 16 + x / 2) * 4..][..4], "at {x},{y}");
+            }
+        }
     }
 
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
