@@ -72,6 +72,9 @@ impl Vkes {
         self.since = std::time::Instant::now();
         let (passes, skipped, [built, millis], waited) = self.renderer.counted();
         log::info!("vkes in {seconds:.1} s: {passes} render passes, {skipped} draws left out for a pipeline, {built} pipelines built in {millis} ms, {:.2} s waiting for the GPU", waited.as_secs_f32());
+        for line in vkes::moved_report() {
+            log::info!("vkes moved {line}");
+        }
     }
 }
 
@@ -558,8 +561,8 @@ impl Backend {
                 for item in shown.iter_mut() {
                     let Some((image, _)) = item else { continue };
                     let PanelImage::Gpu(now) = *image else { continue };
-                    match vk.renderer.picture(now) {
-                        Ok(Some((pixels, scale))) => *image = PanelImage::Pixels(Arc::unwrap_or_clone(pixels), now.rows.1 * scale, now.columns * scale),
+                    match vk.renderer.shown(now) {
+                        Ok(Some((pixels, width, height))) => *image = PanelImage::Pixels(Arc::unwrap_or_clone(pixels), width, height),
                         Ok(None) => *item = None,
                         Err(error) => {
                             log::error!("the GPU could not show a screen, {error}");
