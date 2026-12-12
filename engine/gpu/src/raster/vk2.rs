@@ -156,6 +156,13 @@ struct Program {
     constants: [u32; CONSTANTS],
 }
 
+/// numbers as the GPU reads them, the machines this runs on being little endian
+pub(crate) fn as_bytes<T: Copy + 'static>(values: &[T]) -> &[u8] {
+    const { assert!(cfg!(target_endian = "little")) };
+    // SAFETY: only used for f32, u16 and u32, which have no padding
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
 fn build(device: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, program: Program, key: &PipelineKey) -> Result<vk::Pipeline, String> {
     let entries: [vk::SpecializationMapEntry; CONSTANTS] = std::array::from_fn(|i| vk::SpecializationMapEntry { constant_id: i as u32, offset: i as u32 * 4, size: 4 });
     let data: Vec<u8> = program.constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
@@ -241,7 +248,7 @@ const COMPILERS: usize = 2;
 
 struct Compiler {
     jobs: std::sync::mpsc::Sender<(PipelineKey, Program)>,
-    done: std::sync::mpsc::Receiver<(PipelineKey, Result<vk::Pipeline, String>)>,
+    done: std::sync::mpsc::Receiver<(PipelineKey, Result<vk::Pipeline, String>, std::time::Duration)>,
 }
 
 impl Compiler {
@@ -256,8 +263,9 @@ impl Compiler {
                 .spawn(move || loop {
                     let Ok((key, program)) = queued.lock().map(|queued| queued.recv()).unwrap_or(Err(std::sync::mpsc::RecvError)) else { break };
                     // the thread keeps the device alive, the cache takes care of itself
+                    let started = std::time::Instant::now();
                     let pipeline = build(&shared.device, cache, layout, program, &key);
-                    if made.send((key, pipeline)).is_err() {
+                    if made.send((key, pipeline, started.elapsed())).is_err() {
                         break;
                     }
                 })
@@ -342,6 +350,8 @@ pub(crate) struct Gpu {
     compiler: Compiler,
     compiling: HashMap<PipelineKey, std::time::Instant>,
     failed: std::collections::HashSet<PipelineKey>,
+    /// pipelines the other threads made, the time in all and the longest
+    pub(crate) compiled: (u32, std::time::Duration, std::time::Duration),
     /// pipelines made since the cache was last saved
     unsaved: u32,
     /// time spent waiting for the GPU and how often, since last asked
@@ -398,6 +408,7 @@ impl Gpu {
                 compiler: Compiler::new(&shared, cache, layout)?,
                 compiling: HashMap::new(),
                 failed: Default::default(),
+                compiled: Default::default(),
                 shared,
                 device,
                 memory_types,
@@ -860,13 +871,11 @@ impl Gpu {
     /// thread and the draw refused until it is there: the Mali compiler takes
     /// a game's vertex program tens of seconds at worst.
     fn pipeline(&mut self, key: &PipelineKey, waits: bool) -> Result<vk::Pipeline, String> {
-        while let Ok((key, made)) = self.compiler.done.try_recv() {
-            if let Some(started) = self.compiling.remove(&key) {
-                let took = started.elapsed().as_secs_f32();
-                if took > 1.0 {
-                    log::info!("vk2: a pipeline took {took:.1} s to compile");
-                }
-            }
+        while let Ok((key, made, took)) = self.compiler.done.try_recv() {
+            self.compiling.remove(&key);
+            self.compiled.0 += 1;
+            self.compiled.1 += took;
+            self.compiled.2 = self.compiled.2.max(took);
             match made {
                 Ok(pipeline) => {
                     self.unsaved += 1;

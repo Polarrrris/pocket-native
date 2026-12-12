@@ -1,7 +1,7 @@
 //! vertices the GPU shades: the game's vertex programs translated on a thread
 //! of their own, their block, and the fetched arrays bound as vertex buffers.
 
-use super::{Array, Blob, Gpu, SHADING_WORDS};
+use super::{as_bytes, Array, Blob, Gpu, SHADING_WORDS};
 use crate::device::SharedDevice;
 use crate::raster::host::{Input, Shading};
 use crate::raster::vulkan::{fetch_code, find_fetch_formats, plain_multiplies, FETCH_FORMATS};
@@ -30,7 +30,7 @@ pub(super) struct Shaders {
 /// what a draw's vertices are fed to the GPU as.
 pub(super) struct Vertices {
     pub(super) module: vk::ShaderModule,
-    pub(super) block: Vec<u8>,
+    pub(super) block: Vec<u32>,
     pub(super) arrays: Vec<(Array, usize, u64)>,
     /// each array's bytes, and whether they stay the same
     bytes: Vec<(Arc<[u8]>, bool)>,
@@ -46,11 +46,13 @@ impl Vertices {
 }
 
 /// indices as the GPU reads them, two bytes each where they fit.
-pub(super) fn indices(indices: &[u32]) -> (Vec<u8>, vk::IndexType) {
+pub(super) fn indices<'a>(indices: &'a [u32], short: &'a mut Vec<u16>) -> (&'a [u8], vk::IndexType) {
     if indices.iter().fold(0, |all, &index| all | index) <= 0xFFFF {
-        (indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect(), vk::IndexType::UINT16)
+        short.clear();
+        short.extend(indices.iter().map(|&i| i as u16));
+        (as_bytes(short), vk::IndexType::UINT16)
     } else {
-        (indices.iter().flat_map(|&i| i.to_le_bytes()).collect(), vk::IndexType::UINT32)
+        (as_bytes(indices), vk::IndexType::UINT32)
     }
 }
 
@@ -150,7 +152,7 @@ impl Shaders {
         words.extend(defaults.as_flattened().iter().map(|value| value.to_bits()));
         Ok(Vertices {
             module,
-            block: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            block: words,
             arrays,
             bytes: fetched.arrays.iter().map(|array| (array.bytes.clone(), !array.changed)).collect(),
         })

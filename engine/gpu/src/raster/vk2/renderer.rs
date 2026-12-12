@@ -4,7 +4,7 @@
 
 use super::pica::{self, Units};
 use super::shade::{self, Shaders, Vertices};
-use super::{Array, Blob, Draw as Call, Gpu, ProgramId, State, TextureId, CONSTANTS, UNITS};
+use super::{as_bytes, Array, Blob, Draw as Call, Gpu, ProgramId, State, TextureId, CONSTANTS, UNITS};
 use crate::device::SharedDevice;
 use crate::format::{morton_offset, ColorFormat};
 use crate::raster::gles::{crop, format_index, pixel_offset, same, store_rows, Gles};
@@ -149,6 +149,8 @@ pub(crate) struct Renderer {
     words: Vec<u32>,
     tables: Vec<u8>,
     tables_id: u64,
+    /// room for a draw's indices in two bytes
+    short: Vec<u16>,
     tables_of: Option<(u64, u64, u64)>,
     /// what the rasterizer is asking for, for the report
     pub(crate) why: &'static str,
@@ -193,6 +195,7 @@ impl Renderer {
             words: Vec::new(),
             tables: vec![0; TABLES_SIZE],
             tables_id: 0,
+            short: Vec::new(),
             tables_of: None,
             why: "",
             counts: Counts::default(),
@@ -529,7 +532,9 @@ impl Renderer {
             draw.fog_table.entries().as_flattened(),
         ];
         self.tables.clear();
-        self.tables.extend(parts.into_iter().flatten().flat_map(|value| value.to_le_bytes()));
+        for part in parts {
+            self.tables.extend_from_slice(as_bytes(part));
+        }
         self.tables.resize(TABLES_SIZE, 0);
         self.tables_id += 1;
     }
@@ -661,23 +666,23 @@ impl Renderer {
             }
         }
 
-        let uniforms: Vec<u8> = self.words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let uniforms = as_bytes(&self.words);
         self.gpu.set_target(Some(self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture));
         match (draw.geometry, &vertices) {
             (Geometry::Shaded(shading), Some(made)) => {
-                let (indices, kind) = shade::indices(shading.indices);
+                let (indices, kind) = shade::indices(shading.indices, &mut self.short);
                 self.gpu.draw(&Call {
                     program,
                     state: &state,
                     blobs: &made.blobs(),
                     arrays: &made.arrays,
-                    indices: Some((&indices, kind)),
+                    indices: Some((indices, kind)),
                     count: shading.indices.len() as u32,
                     textures,
-                    uniforms: &uniforms,
+                    uniforms,
                     tables: &self.tables,
                     tables_id: self.tables_id,
-                    shading: &made.block,
+                    shading: as_bytes(&made.block),
                 })
             }
             (Geometry::Triangles(triangles), _) => {
@@ -692,7 +697,7 @@ impl Renderer {
                     indices: None,
                     count: (triangles.len() * 3) as u32,
                     textures,
-                    uniforms: &uniforms,
+                    uniforms,
                     tables: &self.tables,
                     tables_id: self.tables_id,
                     shading: &[],
@@ -1218,6 +1223,10 @@ impl Renderer {
             return Ok(());
         }
         self.gpu.save_cache();
+        let (made, took, longest) = std::mem::take(&mut self.gpu.compiled);
+        if made > 0 {
+            log::info!("vk2: {made} pipelines compiled, {:.1} s of compiling, the longest {:.1} s", took.as_secs_f32(), longest.as_secs_f32());
+        }
         let (compiling, oldest) = self.gpu.compiling();
         if compiling > 0 {
             log::info!("vk2: {compiling} pipelines compiling, the oldest for {oldest:.0} s");
