@@ -301,6 +301,8 @@ pub(crate) struct Readback {
     memory: vk::DeviceMemory,
     mapped: *mut u8,
     len: u64,
+    /// whether the CPU sees the GPU's writes without being told
+    coherent: bool,
     /// the frame that fills it, and which recording of it
     filled: Option<(usize, u64)>,
 }
@@ -1228,10 +1230,23 @@ impl Gpu {
             let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(len).usage(vk::BufferUsageFlags::TRANSFER_DST), None).map_err(failed("create a buffer"))?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
             use vk::MemoryPropertyFlags as M;
-            let memory = self.memory(requirements, M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED).or_else(|_| self.memory(requirements, M::HOST_VISIBLE | M::HOST_COHERENT))?;
+            // read by the CPU, so cached above all: Mali's cached memory is
+            // not coherent, and its coherent memory is read a word at a time
+            let both = M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED;
+            let (memory, coherent) = match self.memory(requirements, both) {
+                Ok(memory) => (memory, true),
+                Err(_) => match self.memory(requirements, M::HOST_VISIBLE | M::HOST_CACHED) {
+                    Ok(memory) => (memory, false),
+                    Err(_) => (self.memory(requirements, M::HOST_VISIBLE | M::HOST_COHERENT)?, true),
+                },
+            };
+            if self.readbacks.is_empty() {
+                let kinds: Vec<u32> = self.memory_types.memory_types[..self.memory_types.memory_type_count as usize].iter().map(|kind| kind.property_flags.as_raw()).collect();
+                log::info!("vk2: screens read back through {}coherent memory, the kinds there are {kinds:?}", if coherent { "" } else { "cached, not " });
+            }
             self.device.bind_buffer_memory(buffer, memory, 0).map_err(failed("bind a buffer"))?;
             let mapped = self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(failed("map a buffer"))? as *mut u8;
-            Readback { buffer, memory, mapped, len, filled: None }
+            Readback { buffer, memory, mapped, len, coherent, filled: None }
         };
         self.readbacks.push(made);
         Ok(self.readbacks.len() - 1)
@@ -1285,6 +1300,11 @@ impl Gpu {
             }
         }
         let buffer = &self.readbacks[readback];
+        if !buffer.coherent {
+            let range = [vk::MappedMemoryRange::default().memory(buffer.memory).size(vk::WHOLE_SIZE)];
+            // SAFETY: the whole of a mapped allocation the GPU has finished with
+            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(failed("read the GPU's memory"))?;
+        }
         // SAFETY: filled and finished, within the mapping
         Ok(Some(unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.len as usize) }.to_vec()))
     }
