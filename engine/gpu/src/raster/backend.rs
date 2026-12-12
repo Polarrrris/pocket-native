@@ -303,6 +303,7 @@ impl Backend {
     }
 
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
+        tally(|tally| tally.transfers += 1);
         match self {
             Backend::Gles(hardware) => hardware.display_transfer(memory, t),
             Backend::Vulkan(vk) => { vk.hardware.why = "display transfer"; &mut vk.hardware }.display_transfer(
@@ -330,6 +331,25 @@ impl Backend {
     }
 
     pub(crate) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
+        let drawn = self.draw_on(memory, draw);
+        if drawn.is_ok() {
+            tally(|tally| {
+                let triangles = match draw.geometry {
+                    Geometry::Triangles(triangles) => triangles.len(),
+                    Geometry::Shaded(shading) => shading.indices.len() / 3,
+                };
+                let [left, bottom, right, top] = draw.scissor;
+                let area = (right.min(draw.width as i32) - left.max(0)).max(0) as u64 * (top.min(draw.height as i32) - bottom.max(0)).max(0) as u64;
+                let into = tally.targets.entry((draw.target, draw.width, draw.height)).or_default();
+                into.0 += 1;
+                into.1 += triangles as u64;
+                into.2 += area;
+            });
+        }
+        drawn
+    }
+
+    fn draw_on<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
         let vk = match self {
             Backend::Gles(hardware) => return hardware.draw(memory, draw),
             Backend::Vk2(vk) => return vk.renderer.draw(memory, draw),
@@ -453,6 +473,7 @@ impl Backend {
     }
 
     pub(crate) fn present(&mut self, mut shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
+        tally(Tally::presented);
         let vk = match self {
             Backend::Gles(hardware) => return hardware.present(shown, cursor, overlays, smooth, interpolate, frames),
             Backend::Vk2(vk) => {
@@ -506,5 +527,47 @@ impl Backend {
             Backend::Vulkan(vk) => vk.panel.stop(),
             Backend::Vk2(vk) => vk.panel.stop(),
         }
+    }
+}
+
+/// what either renderer was asked to draw, to set one against the other.
+#[derive(Default)]
+struct Tally {
+    since: Option<std::time::Instant>,
+    presents: u32,
+    transfers: u32,
+    /// by colour buffer and size: draws, triangles and scissored pixels
+    targets: std::collections::HashMap<(u32, u32, u32), (u32, u64, u64)>,
+}
+
+impl Tally {
+    fn presented(&mut self) {
+        self.presents += 1;
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_secs_f32() < 5.0 {
+            return;
+        }
+        let mut targets: Vec<_> = self.targets.drain().collect();
+        targets.sort_by_key(|&(_, (draws, ..))| std::cmp::Reverse(draws));
+        let sum = targets.iter().fold((0, 0, 0), |sum, &(_, t)| (sum.0 + t.0, sum.1 + t.1, sum.2 + t.2));
+        let each: Vec<String> = targets.iter().take(8).map(|&((addr, width, height), (draws, triangles, area))| format!("{addr:08X} {width}x{height}: {draws} draws {triangles} tris {:.1} Mpx", area as f64 / 1e6)).collect();
+        log::info!(
+            "asked in {:.1} s: {} presents, {} transfers, {} draws {} triangles {:.1} Mpx scissored; {}",
+            since.elapsed().as_secs_f32(),
+            self.presents,
+            self.transfers,
+            sum.0,
+            sum.1,
+            sum.2 as f64 / 1e6,
+            each.join("; ")
+        );
+        *self = Tally { since: Some(std::time::Instant::now()), ..Default::default() };
+    }
+}
+
+fn tally(count: impl FnOnce(&mut Tally)) {
+    static TALLY: std::sync::LazyLock<std::sync::Mutex<Tally>> = std::sync::LazyLock::new(Default::default);
+    if let Ok(mut tally) = TALLY.lock() {
+        count(&mut tally);
     }
 }
