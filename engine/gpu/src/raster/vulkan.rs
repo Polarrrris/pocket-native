@@ -6783,7 +6783,7 @@ fn renders_on(instance: &ash::Instance, device: vk::PhysicalDevice) -> bool {
 /// the format a GPU draws depth buffers into, DEPTH_FORMAT (the console's 24 bits) or where it can't, FLOAT_DEPTH_FORMAT
 /// Vulkan makes every GPU do one of the two, AMD's and Apple's only the floats
 /// ZAKURO_FLOAT_DEPTH set has the floats wherever the GPU does them, to tell the two apart
-fn depth_format(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<vk::Format> {
+pub(crate) fn depth_format(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<vk::Format> {
     let draws_into = |format| {
         // safe bc it's a query on a GPU of the instance
         let features = unsafe { instance.get_physical_device_format_properties(device, format) }.optimal_tiling_features;

@@ -16,6 +16,8 @@ pub(crate) mod gles;
 #[allow(dead_code)]
 pub(crate) mod vulkan;
 #[cfg(feature = "vulkan")]
+mod vk2;
+#[cfg(feature = "vulkan")]
 mod backend;
 #[cfg(feature = "vulkan")]
 pub(crate) type HostRenderer = backend::Backend;
