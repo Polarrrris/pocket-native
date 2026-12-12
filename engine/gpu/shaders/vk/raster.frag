@@ -1,15 +1,22 @@
 #version 450
 
+// in fast mode the colors at half precision, which the GPU works twice as fast
+// as full, what places texels, depth and lights marked highp to stay full
+#ifdef HALF
+precision mediump float;
+precision mediump sampler2D;
+#endif
+
 // the PICA200's fragment stages for one draw, the texture units, fragment lighting and the six combiners, then the alpha test
 // they follow the software rasterizer, which follows the hardware
 
 layout(location = 0) in vec4 in_color;
-layout(location = 1) in vec4 in_texcoords01;
-layout(location = 2) in vec2 in_texcoord2;
-layout(location = 3) noperspective in float in_depth;
+layout(location = 1) in highp vec4 in_texcoords01;
+layout(location = 2) in highp vec2 in_texcoord2;
+layout(location = 3) noperspective in highp float in_depth;
 layout(location = 4) in vec4 in_quaternion;
 // the view vector, and in w texture coord set 0's w
-layout(location = 5) in vec4 in_view;
+layout(location = 5) in highp vec4 in_view;
 
 layout(location = 0) out vec4 out_color;
 
@@ -131,12 +138,12 @@ vec4 unpack_color(uint value) {
 
 // a texture unit's sample, w/ v = 0 at the bottom row like the PICA has it and the border color outside the
 // texture where the unit clamps to it
-vec4 sample_unit(uint unit, vec2 uv) {
+vec4 sample_unit(uint unit, highp vec2 uv) {
     uint config = units[unit].x;
     uint wrap_t = (config >> 8) & 7u;
     uint wrap_s = (config >> 12) & 7u;
     // precise like the combiners, the driver may still interpolate the coord itself a hair apart from one shader to another
-    precise vec2 st = vec2(uv.x, 1.0 - uv.y);
+    precise highp vec2 st = vec2(uv.x, 1.0 - uv.y);
     // sampled b4 the border gets decided for each fragment,
     // so a texture pack's picture picks which of its sizes to draw w/ from all of a fragment's neighbors
     vec4 sampled;
@@ -158,10 +165,10 @@ precise float lookup(uint table, uint entry, float delta) {
 }
 
 // a procedural texture map read at a coordinate from 0 to 1
-precise float proctex_lookup(uint map, float coordinate) {
-    float at = coordinate * 128.0;
+precise highp float proctex_lookup(uint map, highp float coordinate) {
+    highp float at = coordinate * 128.0;
     uint entry = min(uint(max(at, 0.0)), 127u);
-    vec2 value = tables[PROCTEX_MAPS + map * 128u + entry];
+    highp vec2 value = tables[PROCTEX_MAPS + map * 128u + entry];
     return value.x + (at - float(entry)) * value.y;
 }
 
@@ -170,7 +177,7 @@ vec4 proctex_color(uint entry, uint base) {
 }
 
 // a pseudo random value from -1 to 1 for a point of the noise's grid
-float proctex_random(uint x, uint y) {
+highp float proctex_random(uint x, uint y) {
     const uint rows[16] = uint[16](0u, 4u, 10u, 8u, 4u, 9u, 7u, 12u, 5u, 15u, 13u, 14u, 11u, 15u, 2u, 11u);
     const uint mixes[16] = uint[16](10u, 2u, 15u, 8u, 0u, 7u, 4u, 5u, 5u, 13u, 2u, 6u, 13u, 9u, 3u, 14u);
     uint u = (((x % 9u + 2u) * 3u) & 0xFu) ^ rows[(x / 9u) & 0xFu];
@@ -185,8 +192,8 @@ float proctex_random(uint x, uint y) {
     return -1.0 + float(v) * 2.0 / 15.0;
 }
 
-float proctex_shift(float other, uint mode, uint clamping) {
-    float amount = clamping == 3u ? 1.0 : 0.5;
+highp float proctex_shift(highp float other, uint mode, uint clamping) {
+    highp float amount = clamping == 3u ? 1.0 : 0.5;
     int o = int(other);
     if (mode == 1u) {
         return amount * float((o / 2) % 2);
@@ -196,14 +203,14 @@ float proctex_shift(float other, uint mode, uint clamping) {
     return 0.0;
 }
 
-precise float proctex_clamp(float c, uint mode) {
+precise highp float proctex_clamp(highp float c, uint mode) {
     switch (mode) {
         case 0u: return c > 1.0 ? 0.0 : c;
         case 1u: return min(c, 1.0);
         case 2u: return c - floor(c);
         case 3u: {
             int whole = int(c);
-            float part = c - float(whole);
+            highp float part = c - float(whole);
             return (whole % 2) == 0 ? part : 1.0 - part;
         }
         case 4u: return c <= 0.5 ? 0.0 : 1.0;
@@ -211,8 +218,8 @@ precise float proctex_clamp(float c, uint mode) {
     }
 }
 
-precise float proctex_combine(float u, float v, uint function) {
-    float len = sqrt(u * u + v * v);
+precise highp float proctex_combine(highp float u, highp float v, uint function) {
+    highp float len = sqrt(u * u + v * v);
     switch (function) {
         case 0u: return u;
         case 1u: return u * u;
@@ -229,39 +236,39 @@ precise float proctex_combine(float u, float v, uint function) {
 }
 
 // texture 3, made up from its coords like the software rasterizer has it, precise like the combiners are, same for lighting
-precise vec4 procedural(vec2 uv) {
+precise vec4 procedural(highp vec2 uv) {
     uint config = proctex[0].x;
     uvec2 clamps = uvec2(config & 7u, (config >> 3) & 7u);
-    float u = abs(uv.x);
-    float v = abs(uv.y);
-    vec2 shifts = vec2(proctex_shift(v, (config >> 16) & 3u, clamps.x), proctex_shift(u, (config >> 18) & 3u, clamps.y));
+    highp float u = abs(uv.x);
+    highp float v = abs(uv.y);
+    highp vec2 shifts = vec2(proctex_shift(v, (config >> 16) & 3u, clamps.x), proctex_shift(u, (config >> 18) & 3u, clamps.y));
     if ((config & (1u << 15)) != 0u) {
         uint noise_u = proctex[0].y;
         uint noise_v = proctex[0].z;
-        vec2 frequency = unpackHalf2x16(proctex[0].w);
-        float x = 9.0 * frequency.x * abs(u + float(noise_u >> 16) / 4096.0);
-        float y = 9.0 * frequency.y * abs(v + float(noise_v >> 16) / 4096.0);
+        highp vec2 frequency = unpackHalf2x16(proctex[0].w);
+        highp float x = 9.0 * frequency.x * abs(u + float(noise_u >> 16) / 4096.0);
+        highp float y = 9.0 * frequency.y * abs(v + float(noise_v >> 16) / 4096.0);
         uint xi = uint(x);
         uint yi = uint(y);
-        float xf = x - float(xi);
-        float yf = y - float(yi);
-        float g0 = proctex_random(xi, yi) * (xf + yf);
-        float g1 = proctex_random(xi + 1u, yi) * (xf + yf - 1.0);
-        float g2 = proctex_random(xi, yi + 1u) * (xf + yf - 1.0);
-        float g3 = proctex_random(xi + 1u, yi + 1u) * (xf + yf - 2.0);
-        float s = proctex_lookup(0u, xf);
-        float t = proctex_lookup(0u, yf);
-        float noise = mix(mix(g0, g1, s), mix(g2, g3, s), t);
+        highp float xf = x - float(xi);
+        highp float yf = y - float(yi);
+        highp float g0 = proctex_random(xi, yi) * (xf + yf);
+        highp float g1 = proctex_random(xi + 1u, yi) * (xf + yf - 1.0);
+        highp float g2 = proctex_random(xi, yi + 1u) * (xf + yf - 1.0);
+        highp float g3 = proctex_random(xi + 1u, yi + 1u) * (xf + yf - 2.0);
+        highp float s = proctex_lookup(0u, xf);
+        highp float t = proctex_lookup(0u, yf);
+        highp float noise = mix(mix(g0, g1, s), mix(g2, g3, s), t);
         u = abs(u + noise * float(int(noise_u << 16) >> 16) / 4095.0);
         v = abs(v + noise * float(int(noise_v << 16) >> 16) / 4095.0);
     }
     u = proctex_clamp(u + shifts.x, clamps.x);
     v = proctex_clamp(v + shifts.y, clamps.y);
 
-    float coordinate = proctex_lookup(1u, proctex_combine(u, v, (config >> 6) & 0xFu));
+    highp float coordinate = proctex_lookup(1u, proctex_combine(u, v, (config >> 6) & 0xFu));
     uint lut = proctex[1].x;
-    float width = float((lut >> 11) & 0xFFu);
-    float at = float(proctex[1].y & 0xFFu) + coordinate * max(width - 1.0, 0.0);
+    highp float width = float((lut >> 11) & 0xFFu);
+    highp float at = float(proctex[1].y & 0xFFu) + coordinate * max(width - 1.0, 0.0);
     uint filtering = lut & 7u;
     vec4 color;
     if (filtering == 1u || filtering == 3u || filtering == 5u) {
@@ -318,7 +325,7 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
     vec3 tangent = config == 8u ? rotate(q, surface_tangent) : surface_tangent;
     bool needs_half = (light_flags.w & 1u) != 0u;
     bool needs_view = (light_flags.w & 2u) != 0u;
-    vec3 view = in_view.xyz;
+    highp vec3 view = in_view.xyz;
     vec3 norm_view = needs_view ? normalize(view) : vec3(0.0);
 
     precise vec4 diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);
@@ -339,8 +346,8 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
 
         float distance = 1.0;
         if ((flags & 16u) != 0u) {
-            vec3 offset = -view - light.position.xyz;
-            float place = clamp(light.distance.y * length(offset) + light.distance.x, 0.0, 1.0);
+            highp vec3 offset = -view - light.position.xyz;
+            highp float place = clamp(light.distance.y * length(offset) + light.distance.x, 0.0, 1.0);
             float entry = clamp(floor(place * 256.0), 0.0, 255.0);
             distance = lookup(DISTANCE + number, uint(entry), place * 256.0 - entry);
         }
@@ -607,8 +614,8 @@ void combine_stage(
 // what the GPU shaded maps z/w itself, which the clipper got exactly, precise like the combiners
 // built like that only for a w buffer and for a depth map the viewport can't hold,
 // the rest leave depth to the rasterizer, which lets the GPU skip what's hidden b4 shading it
-float fragment_depth() {
-    precise float depth = in_depth;
+highp float fragment_depth() {
+    precise highp float depth = in_depth;
     uint depth_mode = DYNAMIC != 0u ? flags.x : DEPTH_MODE;
     if ((depth_mode & 2u) != 0u) {
         depth = -gl_FragCoord.z * uintBitsToFloat(flags.z) + uintBitsToFloat(flags.w);
@@ -620,7 +627,7 @@ float fragment_depth() {
 }
 #else
 // the viewport mapped the depth like the PICA does
-float fragment_depth() {
+highp float fragment_depth() {
     return gl_FragCoord.z;
 }
 #endif
@@ -678,9 +685,9 @@ void main() {
     // the fog, by the fragment's depth thru its table, the table's factor of the color and the rest of the fog's, the alpha test came b4
     // 5 turns it on, 7 is gas
     if ((misc.x & 7u) == 5u) {
-        float depth = fragment_depth();
-        precise float index = ((misc.x & 0x10000u) != 0u ? 1.0 - depth : depth) * 128.0;
-        precise float entry = clamp(floor(index), 0.0, 127.0);
+        highp float depth = fragment_depth();
+        precise highp float index = ((misc.x & 0x10000u) != 0u ? 1.0 - depth : depth) * 128.0;
+        precise highp float entry = clamp(floor(index), 0.0, 127.0);
         vec2 lookup = tables[FOG_TABLE + uint(entry)];
         precise float factor = clamp(lookup.x + lookup.y * (index - entry), 0.0, 1.0);
         vec3 fog_color = vec3(fog.x & 0xFFu, (fog.x >> 8) & 0xFFu, (fog.x >> 16) & 0xFFu);

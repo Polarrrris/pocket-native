@@ -55,6 +55,9 @@ const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster.frag.spv");
 /// raster.frag built w/ WRITES_DEPTH, for the draws whose depth the rasterizer can't work out
 const FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster_depth.frag.spv");
+/// the same two with the colors at half precision, for the half speed-up.
+const HALF_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster_half.frag.spv");
+const HALF_FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/vk/raster_depth_half.frag.spv");
 const TRANSFER_SPIRV: &[u8] = include_bytes!("../../shaders/vk/transfer.comp.spv");
 const DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/vk/depth.comp.spv");
 const UPRIGHT_SPIRV: &[u8] = include_bytes!("../../shaders/vk/upright.comp.spv");
@@ -1755,8 +1758,10 @@ impl Hardware {
                     .map_err(vk_error("create a shader module"))
             };
             let vertex_shader = module(VERTEX_SPIRV)?;
-            let fragment_shader = module(FRAGMENT_SPIRV)?;
-            let depth_fragment_shader = module(FRAGMENT_DEPTH_SPIRV)?;
+            let half = crate::fast_with(crate::speedup::HALF);
+            log::info!("vulkan colors at {} precision", if half { "half" } else { "full" });
+            let fragment_shader = module(if half { HALF_FRAGMENT_SPIRV } else { FRAGMENT_SPIRV })?;
+            let depth_fragment_shader = module(if half { HALF_FRAGMENT_DEPTH_SPIRV } else { FRAGMENT_DEPTH_SPIRV })?;
             let shade_shader = module(SHADE_SPIRV)?;
 
             let unmade = || Buffer {
