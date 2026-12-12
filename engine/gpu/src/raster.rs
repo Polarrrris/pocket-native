@@ -2621,7 +2621,12 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     if let (Some((vertex_shader, inputs, order, fetched)), Some(hardware)) = (unshaded, resources.hardware.as_mut()) {
         let target = &state.target;
         let whole = target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8);
-        if hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
+        // the Vulkan renderer only shades what it has the raw arrays of
+        #[cfg(feature = "vulkan")]
+        let takes = fetched.is_some() || !hardware.is_vulkan();
+        #[cfg(not(feature = "vulkan"))]
+        let takes = true;
+        if takes && hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
             let vertex = |i: usize| match fetched {
                 Some((_, counted, _)) => counted[i],
                 None => order.map_or(i, |order| order[i]) as u32,

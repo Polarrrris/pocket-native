@@ -2,14 +2,38 @@
 //! only putting its pictures on the panel. ZAKURO_VULKAN=1 picks Vulkan, and
 //! a device that cannot run it falls back to OpenGL ES.
 
-use super::host::{Draw, Geometry, Transfer};
+use super::host::{Draw, Fetched, FetchedArray, Geometry, Input, Transfer};
 use super::{gles, vulkan, DrawnTexture};
 use crate::format::ColorFormat;
 use crate::shader::glsl::SEMANTICS;
+use crate::shader::INPUT_REGISTERS;
 use crate::{GpuMemory, PanelImage, Picture, ScreenRef};
 use std::sync::Arc;
 
 const _: () = assert!(SEMANTICS == 24);
+
+fn renderer_draw<'a>(draw: &Draw<'a>, geometry: vulkan::Geometry<'a>) -> vulkan::Draw<'a>
+where
+{
+    vulkan::Draw {
+        registers: draw.registers,
+        target: draw.target,
+        format: draw.format,
+        width: draw.width,
+        height: draw.height,
+        scissor: draw.scissor,
+        depth: draw.depth,
+        depth_map: draw.depth_map,
+        geometry,
+        textures: draw.textures,
+        lighting: draw.lighting,
+        tables: draw.tables,
+        proctex: draw.proctex,
+        proctex_tables: draw.proctex_tables,
+        fog: draw.fog,
+        fog_table: draw.fog_table,
+    }
+}
 
 pub(crate) enum Backend {
     Gles(gles::Gles),
@@ -24,6 +48,96 @@ pub(crate) struct Vk {
     /// what each screen showed a presentation ago, which the GPU is done with,
     /// so showing it does not wait for the frame being drawn.
     before: [Option<ScreenRef>; 2],
+    raw: vulkan::RawInputs,
+    counts: Counts,
+}
+
+/// where the draws went since the last report.
+#[derive(Default)]
+struct Counts {
+    /// vertices shaded on the GPU from the title's own arrays.
+    gpu: u32,
+    /// triangles the CPU shaded and placed.
+    cpu: u32,
+    /// sent back to the CPU: the program still translating, or one that
+    /// cannot be, or the draw failed.
+    pending: u32,
+    untranslated: u32,
+    failed: u32,
+    last_error: String,
+    since: Option<std::time::Instant>,
+}
+
+impl Counts {
+    fn report(&mut self) {
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_secs() < 5 {
+            return;
+        }
+        log::info!(
+            "vulkan draws: {} shaded on the GPU, {} placed by the CPU; sent back {} translating, {} untranslatable, {} failed {}",
+            self.gpu, self.cpu, self.pending, self.untranslated, self.failed, self.last_error
+        );
+        *self = Counts { since: Some(std::time::Instant::now()), ..Default::default() };
+    }
+}
+
+/// guest memory with a draw's fetched arrays at addresses 0, 1 and so on,
+/// which no title uses, so the renderer stages them like arrays it read.
+struct Arrays<'a, M> {
+    memory: &'a mut M,
+    arrays: &'a [FetchedArray],
+}
+
+impl<M: GpuMemory> GpuMemory for Arrays<'_, M> {
+    fn read(&mut self, addr: u32, out: &mut [u8]) {
+        self.memory.read(addr, out)
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) {
+        self.memory.write(addr, data)
+    }
+    fn slice(&mut self, addr: u32, len: usize) -> Option<&[u8]> {
+        match self.arrays.get(addr as usize) {
+            Some(array) => array.bytes.get(..len),
+            None => self.memory.slice(addr, len),
+        }
+    }
+    fn slice_mut(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
+        self.memory.slice_mut(addr, len)
+    }
+    fn translate(&self, paddr: u32) -> u32 {
+        self.memory.translate(paddr)
+    }
+    fn guard(&mut self, addr: u32, len: u32) {
+        self.memory.guard(addr, len)
+    }
+    fn guard_writes(&mut self, addr: u32, len: u32) {
+        self.memory.guard_writes(addr, len)
+    }
+    fn watch(&mut self, addr: u32, len: u32) -> Option<u64> {
+        match self.arrays.get(addr as usize) {
+            Some(_) => None,
+            None => self.memory.watch(addr, len),
+        }
+    }
+    fn unchanged(&mut self, addr: u32, len: u32, watch: u64) -> bool {
+        self.memory.unchanged(addr, len, watch)
+    }
+}
+
+/// the fetched arrays and attributes in the renderer's terms.
+fn describe(fetched: &Fetched, raw: &mut vulkan::RawInputs) {
+    raw.arrays.clear();
+    raw.arrays.extend(fetched.arrays.iter().enumerate().map(|(index, array)| (index as u32, array.bytes.len() as u32)));
+    for (register, input) in fetched.inputs.iter().enumerate() {
+        (raw.fields[register], raw.defaults[register]) = match *input {
+            Input::Constant(value) => (None, value),
+            Input::Array { array, offset, ty, count } => {
+                let stride = fetched.arrays[array].stride;
+                (Some(vulkan::RawField { array, stride, offset, ty, count }), [0.0, 0.0, 0.0, 1.0])
+            }
+        };
+    }
 }
 
 /// calls the method the same way on either renderer.
@@ -44,7 +158,8 @@ fn vulkan() -> Result<Box<Vk>, String> {
     let hardware = vulkan::Hardware::with_device(Arc::new(device), false, vulkan::pipeline_cache(0))?;
     let panel = gles::Gles::new()?;
     let name = format!("Vulkan, {}", hardware.name());
-    Ok(Box::new(Vk { hardware, panel, name, before: [None; 2] }))
+    let raw = vulkan::RawInputs { arrays: Vec::new(), fields: [None; INPUT_REGISTERS], defaults: [[0.0; 4]; INPUT_REGISTERS] };
+    Ok(Box::new(Vk { hardware, panel, name, before: [None; 2], raw, counts: Counts::default() }))
 }
 
 impl Backend {
@@ -72,14 +187,15 @@ impl Backend {
     pub(crate) fn shades(&self) -> bool {
         match self {
             Backend::Gles(hardware) => hardware.shades(),
-            Backend::Vulkan(vk) => vk.hardware.shades(),
+            // the draws it fetched arrays for
+            Backend::Vulkan(_) => true,
         }
     }
 
     pub(crate) fn fetches(&self) -> bool {
         match self {
             Backend::Gles(hardware) => hardware.fetches(),
-            Backend::Vulkan(_) => false,
+            Backend::Vulkan(_) => true,
         }
     }
 
@@ -139,47 +255,44 @@ impl Backend {
             Backend::Gles(hardware) => return hardware.draw(memory, draw),
             Backend::Vulkan(vk) => vk,
         };
-        let shading;
-        let in_order: Vec<u32>;
-        let geometry = match draw.geometry {
+        let vk = &mut **vk;
+        match draw.geometry {
             Geometry::Triangles(triangles) => {
                 let vertices = triangles.as_flattened();
-                in_order = (0..vertices.len() as u32).collect();
-                vulkan::Geometry::Placed { vertices, indices: &in_order }
+                let indices: Vec<u32> = (0..vertices.len() as u32).collect();
+                vk.counts.cpu += 1;
+                vk.hardware.draw(memory, &renderer_draw(draw, vulkan::Geometry::Placed { vertices, indices: &indices }))
             }
             Geometry::Shaded(from) => {
-                shading = vulkan::Shading {
+                let Some(fetched) = from.fetched else { return Err("only fetched arrays go to the GPU".to_owned()) };
+                if let Err(unready) = vk.hardware.ready(from.unit, from.semantics) {
+                    match unready {
+                        vulkan::Unready::Pending => vk.counts.pending += 1,
+                        vulkan::Unready::Failed => vk.counts.untranslated += 1,
+                    }
+                    return Err("the vertex program is not translated".to_owned());
+                }
+                describe(fetched, &mut vk.raw);
+                let shading = vulkan::Shading {
                     unit: from.unit,
-                    inputs: vulkan::Inputs::Decoded(from.inputs),
+                    inputs: vulkan::Inputs::Raw(&vk.raw),
                     primitives: vulkan::Primitives::Triangles(from.indices),
                     semantics: from.semantics,
                     viewport: from.viewport,
                     cull: from.cull,
                 };
-                vulkan::Geometry::Shaded(&shading)
+                let mut memory = Arrays { memory, arrays: &fetched.arrays };
+                let drawn = vk.hardware.draw(&mut memory, &renderer_draw(draw, vulkan::Geometry::Shaded(&shading)));
+                match &drawn {
+                    Ok(()) => vk.counts.gpu += 1,
+                    Err(error) => {
+                        vk.counts.failed += 1;
+                        vk.counts.last_error.clone_from(error);
+                    }
+                }
+                drawn
             }
-        };
-        vk.hardware.draw(
-            memory,
-            &vulkan::Draw {
-                registers: draw.registers,
-                target: draw.target,
-                format: draw.format,
-                width: draw.width,
-                height: draw.height,
-                scissor: draw.scissor,
-                depth: draw.depth,
-                depth_map: draw.depth_map,
-                geometry,
-                textures: draw.textures,
-                lighting: draw.lighting,
-                tables: draw.tables,
-                proctex: draw.proctex,
-                proctex_tables: draw.proctex_tables,
-                fog: draw.fog,
-                fog_table: draw.fog_table,
-            },
-        )
+        }
     }
 
     pub(crate) fn screen(&mut self, addr: u32, size: (u32, u32), stride: u32, format: ColorFormat, guest: &[u8]) -> Option<ScreenRef> {
@@ -273,6 +386,7 @@ impl Backend {
                 None => *item = None,
             }
         }
+        vk.counts.report();
         vk.panel.present(shown, cursor, overlays, smooth, false, frames);
     }
 

@@ -162,6 +162,11 @@ const COMPARES: [vk::CompareOp; 8] = [
 ];
 
 /// what a draw needs from the rasterizer
+pub(super) enum Unready {
+    Pending,
+    Failed,
+}
+
 pub(super) struct Draw<'a> {
     pub(super) registers: &'a [u32],
     pub(super) target: u32,
@@ -3371,6 +3376,22 @@ impl Hardware {
     #[cfg(test)]
     pub(super) fn translated_pipelines(&self) -> usize {
         self.pipelines.keys().filter(|key| matches!(key.vertex, VertexStage::Translated(_))).count()
+    }
+
+    /// whether a program is translated, so a draw of it can go to the GPU
+    /// without shade.vert interpreting it, the translation starting the
+    /// first time it is asked about.
+    pub(super) fn ready(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<(), Unready> {
+        if !self.translates {
+            return Err(Unready::Failed);
+        }
+        self.collect();
+        let key = (unit.fingerprint(), unit.entry_point, semantics);
+        match self.translation(unit, key) {
+            Translation::Done(_) => Ok(()),
+            Translation::Pending => Err(Unready::Pending),
+            Translation::Failed => Err(Unready::Failed),
+        }
     }
 
     /// the stage a draw's program runs in, and if it's still being translated
