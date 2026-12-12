@@ -303,7 +303,14 @@ impl Backend {
     }
 
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
-        tally(|tally| tally.transfers += 1);
+        tally(|tally| {
+            tally.transfers += 1;
+            let (draws, triangles) = std::mem::take(&mut tally.since_transfer);
+            let into = tally.outputs.entry((t.output, t.input)).or_default();
+            into.0 += 1;
+            into.1 += draws;
+            into.2 += triangles;
+        });
         match self {
             Backend::Gles(hardware) => hardware.display_transfer(memory, t),
             Backend::Vulkan(vk) => { vk.hardware.why = "display transfer"; &mut vk.hardware }.display_transfer(
@@ -344,6 +351,8 @@ impl Backend {
                 into.0 += 1;
                 into.1 += triangles as u64;
                 into.2 += area;
+                tally.since_transfer.0 += 1;
+                tally.since_transfer.1 += triangles as u64;
             });
         }
         drawn
@@ -538,6 +547,10 @@ struct Tally {
     transfers: u32,
     /// by colour buffer and size: draws, triangles and scissored pixels
     targets: std::collections::HashMap<(u32, u32, u32), (u32, u64, u64)>,
+    since_transfer: (u64, u64),
+    /// by output and input of a transfer: times, and the draws and triangles
+    /// before each
+    outputs: std::collections::HashMap<(u32, u32), (u32, u64, u64)>,
 }
 
 impl Tally {
@@ -560,6 +573,15 @@ impl Tally {
             sum.1,
             sum.2 as f64 / 1e6,
             each.join("; ")
+        );
+        let mut outputs: Vec<_> = self.outputs.drain().collect();
+        outputs.sort_unstable();
+        let outputs: Vec<String> = outputs.iter().map(|&((output, input), (times, draws, triangles))| format!("{input:08X}>{output:08X} x{times}: {} draws {} tris each", draws / times as u64, triangles / times as u64)).collect();
+        let pictures = crate::PICTURES.each_ref().map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed));
+        log::info!(
+            "asked: pictures begun {} other {} top, left out {} as frames {} right eye {} bottom; of the top, {} stereo {} taken for the right eye {} with skipping given up; {}",
+            pictures[0], pictures[1], pictures[2], pictures[3], pictures[4], pictures[5], pictures[6], pictures[7],
+            outputs.join("; ")
         );
         *self = Tally { since: Some(std::time::Instant::now()), ..Default::default() };
     }

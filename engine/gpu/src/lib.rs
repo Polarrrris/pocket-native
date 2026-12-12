@@ -85,6 +85,12 @@ pub trait GpuMemory {
 type Span = (u32, u32);
 
 /// a title drawing a stereo picture draw by draw with the 3D slider down:
+/// pictures begun: drawn for the bottom or another screen and for the top,
+/// left out as frames skipped, the right eye's and the bottom's, then of the
+/// top ones those of a stereo title, taken for the right eye's, and with
+/// that skipping given up.
+pub(crate) static PICTURES: [std::sync::atomic::AtomicU32; 8] = [const { std::sync::atomic::AtomicU32::new(0) }; 8];
+
 /// both eyes' colour and depth buffers filled alike, each draw into one eye
 /// followed by the same draw into the other. such a pair is drawn once, into
 /// the buffers the pair was first found drawing into, and the other eye's
@@ -1580,6 +1586,15 @@ impl Gpu {
             let drawn = (drawn, drawn.saturating_add((dimensions & 0x7FF) * (((dimensions >> 12) & 0x3FF) + 1) * 4));
             self.skipped_bottom = screen == 1 && self.bottom_from.is_some_and(|(start, end)| drawn.0 < end && start < drawn.1) && self.skips_bottom();
             self.skipping = skip_draws || right_eye || self.skipped_bottom;
+            // by screen drawn or why not, for the report
+            let why = if skip_draws { 2 } else if right_eye { 3 } else if self.skipped_bottom { 4 } else { (screen == 2) as usize };
+            PICTURES[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if screen == 2 {
+                let seen = [self.stereo, self.right_eye_candidate, self.right_eye_wrong];
+                for (count, seen) in PICTURES[5..].iter().zip(seen) {
+                    count.fetch_add(seen as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             self.skipped_targets.clear();
         } else if self.screens_drawn | screen != self.screens_drawn {
             if self.screens_drawn == 0 && screen == 2 {
