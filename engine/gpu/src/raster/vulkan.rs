@@ -79,6 +79,23 @@ const RING_FLUSH: u64 = RING_SIZE / 2;
 /// where vertex arrays that stay the same go once and stay, instead of into each batch's ring again, see Hardware::kept
 const HEAP_SIZE: u64 = 32 << 20;
 
+/// the plain-math speed-up, like the GLES renderer's: a vertex program multiplying
+/// as the GPU does rather than working out the PICA's 0 times infinity = 0 for every
+/// product, what makes infinities held at the largest finite float instead
+fn plain_multiplies(source: &str) -> String {
+    const LARGEST: &str = "-3.4028235e38, 3.4028235e38";
+    source
+        .replace(
+            "    float product = a * b;\n    return isnan(product) && !isnan(a) && !isnan(b) ? 0.0 : product;\n",
+            "    return a * b;\n",
+        )
+        .replace("return vec4(multiply(a.x, b.x), multiply(a.y, b.y), multiply(a.z, b.z), multiply(a.w, b.w));", "return a * b;")
+        .replace("vec4(1.0 / a.x)", &format!("vec4(clamp(1.0 / a.x, {LARGEST}))"))
+        .replace("vec4(1.0 / sqrt(a.x))", &format!("vec4(clamp(1.0 / sqrt(a.x), {LARGEST}))"))
+        .replace("vec4(log2(a.x))", &format!("vec4(clamp(log2(a.x), {LARGEST}))"))
+        .replace("vec4(exp2(a.x))", &format!("vec4(clamp(exp2(a.x), {LARGEST}))"))
+}
+
 fn stamp() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1359,6 +1376,7 @@ fn work(
             // a panic is a bug in the translation, the interpreter can cover for it
             let source = std::panic::catch_unwind(|| glsl::translate(&program, key.1, &key.2))
                 .unwrap_or_else(|_| Err("the translation panicked".to_owned()));
+            let source = source.map(|source| if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&source) } else { source });
             let made = source.and_then(|source| Ok((glsl::compile(&source)?, source)));
             match &made {
                 Ok(_) => log::debug!(
@@ -1678,6 +1696,8 @@ pub struct Hardware {
     halve: bool,
     /// transfers and copies left to the CPU because of a half size surface
     pub(super) half_sent_back: u32,
+    /// depth buffers forgotten rather than written back
+    pub(super) dropped: u32,
     timing: Option<Timing>,
     barriers: u64,
     /// was anything that writes memory recorded since the last barrier, w/o that another one adds nothing
@@ -1914,6 +1934,7 @@ impl Hardware {
                 depth_blits,
                 halve: std::env::var_os("ZAKURO_HALF_TOP").is_some(),
                 half_sent_back: 0,
+                dropped: 0,
                 // the queue has to count time for timestamps to mean anything
                 timing: (std::env::var_os("ZAKURO_GPU_TIMES").is_some() && timestamps).then(|| Timing {
                         period: properties.limits.timestamp_period as f64,
@@ -2691,6 +2712,17 @@ impl Hardware {
             }
             None => true,
         });
+        // a depth buffer a color buffer is drawn over is another buffer's memory
+        // by now, its depth isn't waited for and written back
+        if matches!(self.surfaces[index].kind, Kind::Color(_)) && crate::fast_with(crate::speedup::CLEARS) {
+            others.retain(|&other| {
+                let depth = matches!(self.surfaces[other].kind, Kind::Depth(_));
+                if depth {
+                    self.drop_drawn(memory, other);
+                }
+                !depth
+            });
+        }
         if !others.is_empty() {
             for &other in &others {
                 let note = format!("overlap: wants {} rows {rows:?}, writes back {}", self.describe(index), self.describe(other));
@@ -3478,6 +3510,14 @@ impl Hardware {
                 s.dirty_overlaps(addr, len) && (s.addr < addr || s.addr as u64 + s.size() as u64 > end) && !cleared(s)
             })
             .collect();
+        // a depth buffer a fill runs over in part is another buffer's memory by now,
+        // its depth past the fill went w/ the frame that drew it
+        let (dropped, partial): (Vec<usize>, Vec<usize>) = partial
+            .into_iter()
+            .partition(|&i| matches!(self.surfaces[i].kind, Kind::Depth(_)) && crate::fast_with(crate::speedup::CLEARS));
+        for index in dropped {
+            self.drop_drawn(memory, index);
+        }
         // instead of coming down now (that waits for the GPU), what it drew past the fill can come down when something needs it
         // Inazuma Eleven GO clears a depth buffer over the start of another every frame, which it clears whole b4 drawing into it again
         let written: Vec<usize> = partial.into_iter().filter(|&i| !self.surfaces[i].supersede(addr, len)).collect();
@@ -3485,6 +3525,18 @@ impl Hardware {
             self.write_back(memory, written)?;
         }
         Ok(())
+    }
+
+    /// forgets what the GPU drew into a surface, memory is taken as it is
+    fn drop_drawn<M: GpuMemory>(&mut self, memory: &mut M, index: usize) {
+        let surface = &mut self.surfaces[index];
+        let (addr, size) = (surface.addr, surface.size() as usize);
+        let shadow = surface.shadow();
+        shadow.resize(size, 0);
+        memory.read(addr, shadow);
+        (surface.dirty, surface.stale, surface.cleared, surface.checked) = (None, None, None, false);
+        (surface.guarded, surface.write_guarded) = (None, None);
+        self.dropped += 1;
     }
 
     /// copies the vertices the CPU shaded and placed into the batch,
