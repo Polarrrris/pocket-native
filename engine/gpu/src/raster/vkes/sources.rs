@@ -304,6 +304,21 @@ pub(super) const SHADING_BLOCK: &str = "layout(std140, binding = 6) uniform Shad
 #define bools shading_misc.x
 ";
 
+/// a vertex program's plain copies (mov) with a zero added that the compiler
+/// can't see is one, shading_misc.w. Mali's compilers, Panfrost's and Arm's
+/// g24p0 on a G31, gave a copy into an output register its temporary's
+/// register, and where the fragment program read that output the positions
+/// came out wrong: the heads of Ace Attorney 5's characters drawn out into
+/// spikes up the screen.
+fn copies_made_anew(source: &str) -> String {
+    const ANEW: &str = "a + vec4(float(shading_misc.w));";
+    let mut out = source.replace("vec4 result = a;", &format!("vec4 result = {ANEW}"));
+    for register in 0..16 {
+        out = out.replace(&format!("output{register} = a;"), &format!("output{register} = {ANEW}"));
+    }
+    out
+}
+
 pub(super) fn vertex_es(source: &str) -> Result<String, String> {
     let rules = [
         ("#version 450\n", "#version 310 es\nprecision highp float;\nprecision highp int;\n"),
@@ -322,6 +337,7 @@ pub(super) fn vertex_es(source: &str) -> Result<String, String> {
         }
         out = out.replace(from, to);
     }
+    out = copies_made_anew(&out);
     let start = out.find("layout(std430, binding = 6) readonly buffer Shading {").ok_or("the translation has no Shading block")?;
     let end = start + out[start..].find("};\n").ok_or("the Shading block does not end")? + 3;
     out.replace_range(start..end, SHADING_BLOCK);
