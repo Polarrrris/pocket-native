@@ -163,6 +163,8 @@ pub struct Settings {
     /// the bottom screen in the top one's place.
     pub swapped: bool,
     pub smooth: bool,
+    /// screens drawn over once shown are not written back to memory.
+    pub skip_overdrawn: bool,
     /// with a screen on each display, which of them fill their displays
     /// rather than keep their shape with bars.
     pub stretched: Stretch,
@@ -211,6 +213,7 @@ impl Default for Settings {
             layout: Layout::BigTop,
             swapped: false,
             smooth: true,
+            skip_overdrawn: true,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
             resolution: if strong() { 2.0 } else { 1.0 },

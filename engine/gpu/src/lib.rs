@@ -178,6 +178,20 @@ pub(crate) fn fast() -> bool {
     })
 }
 
+static SKIP_OVERDRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// whether screens drawn over once shown are forgotten rather than written
+/// back to memory. can change while the game runs.
+pub fn set_skip_overdrawn(on: bool) {
+    if SKIP_OVERDRAWN.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        log::info!("skipping overdrawn screens {}", if on { "on" } else { "off" });
+    }
+}
+
+pub(crate) fn skips_overdrawn() -> bool {
+    SKIP_OVERDRAWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// whether a switch is set in the environment, noted in the log the first
 /// time it is read set.
 pub(crate) fn switch(variable: &str, what: &str) -> bool {

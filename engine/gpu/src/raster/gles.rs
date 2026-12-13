@@ -132,6 +132,8 @@ struct Surface {
     /// another surface has: a texture padded to a wider row whose last
     /// row's padding runs into the picture copied into it.
     tail_gap: u32,
+    /// a display transfer has taken all that was drawn since it last was.
+    shown: bool,
 }
 
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -192,6 +194,7 @@ impl Surface {
         });
         self.picture = None;
         self.version = next_version();
+        self.shown = false;
     }
 }
 
@@ -2983,6 +2986,9 @@ impl Gles {
             gl.dispatch_compute(up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8), 1);
             gl.memory_barrier(glow::ALL_BARRIER_BITS);
         });
+        // up to a row of tiles past the copy, which a drawing's rows round to
+        let taken = &mut self.surfaces[source];
+        taken.shown |= taken.dirty.is_some_and(|(first, last)| row <= first && last <= row + rows + 8);
         let target = &mut self.surfaces[target];
         target.drew((0, target.height));
         target.screen_batch += 1;
@@ -3591,6 +3597,7 @@ impl Gles {
                     used: self.flushes,
                     matched: (0, 0),
                     tail_gap: 0,
+                    shown: false,
                 });
                 self.surfaces.len() - 1
             }
@@ -3615,6 +3622,33 @@ impl Gles {
                 }
             }
             others.retain(|&other| !matches!(self.surfaces[other].kind, Kind::Depth(_)));
+        }
+        // games draw their screens in turn over the same memory: a colour
+        // drawing already on its way to the screen, or a depth buffer drawn
+        // over by another, is done with, as on the console, where the new
+        // drawing just lands on it. Writing it out and reading it back every
+        // frame took most of the GL thread in Dual Destinies.
+        if crate::skips_overdrawn() {
+            let kind = self.surfaces[index].kind;
+            others.retain(|&other| {
+                let s = &mut self.surfaces[other];
+                let done = s.addr != addr
+                    && match (kind, s.kind) {
+                        (Kind::Color(_), Kind::Color(_)) => s.shown,
+                        (Kind::Depth(_), Kind::Depth(_)) => true,
+                        _ => false,
+                    };
+                if done {
+                    // its shadow stays, so memory nothing wrote isn't
+                    // uploaded again under the next drawing into it
+                    if s.shadow.len() != s.size() as usize {
+                        s.shadow.resize(s.size() as usize, 0);
+                        memory.read(s.addr, &mut s.shadow);
+                    }
+                    (s.dirty, s.checked, s.picture) = (None, false, None);
+                }
+                !done
+            });
         }
         if !others.is_empty() {
             self.write_back(memory, others)?;
@@ -3762,6 +3796,7 @@ impl Gles {
         s.dirty = Some(merged);
         s.picture = None;
         s.version = next_version();
+        s.shown = false;
         Ok(true)
     }
 
@@ -3835,7 +3870,7 @@ impl Gles {
         let o = &mut self.surfaces[other];
         (o.dirty, o.checked, o.stale, o.shadow, o.picture) = (left, false, true, Vec::new(), None);
         let s = &mut self.surfaces[index];
-        (s.dirty, s.picture, s.version) = (Some(merged), None, next_version());
+        (s.dirty, s.picture, s.version, s.shown) = (Some(merged), None, next_version(), false);
         Ok(true)
     }
 
@@ -4017,6 +4052,7 @@ impl Gles {
         surface.dirty = Some((0, surface.height));
         surface.checked = false;
         surface.picture = None;
+        surface.shown = false;
         // what the surfaces inside the fill drew before it is gone
         let end = addr as u64 + len as u64;
         for (other, s) in self.surfaces.iter_mut().enumerate() {
@@ -5310,6 +5346,54 @@ mod tests {
         fn write(&mut self, addr: u32, data: &[u8]) {
             self.0[addr as usize..addr as usize + data.len()].copy_from_slice(data);
         }
+    }
+
+    #[test]
+    fn a_screen_drawn_over_one_already_shown_leaves_it_out_of_memory() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let kind = Kind::Color(ColorFormat::Rgba8);
+        let (top, output, width, height) = (0x1000u32, 0x10000u32, 64u32, 32u32);
+        let bottom = top + width * 8 * 4;
+        for shown in [false, true] {
+            let mut memory = Flat(vec![0; 0x20000]);
+            let index = gles.surface_rows(&mut memory, top, (width, height), kind, true, None).unwrap();
+            gles.clear(index, &[1, 2, 3, 4]).unwrap();
+            gles.surfaces[index].drew((0, height));
+            gles.surfaces[index].shown = shown;
+            let over = gles.surface_rows(&mut memory, bottom, (width, 8), kind, true, None).unwrap();
+            gles.surfaces[over].drew((0, 8));
+            assert!(gles.surfaces[index].dirty.is_none());
+            assert_eq!(memory.0[top as usize] == 0, shown, "shown {shown}");
+            gles.surfaces.clear();
+        }
+        // and a transfer is what says so
+        let mut memory = Flat(vec![0; 0x20000]);
+        let index = gles.surface_rows(&mut memory, top, (width, height), kind, true, None).unwrap();
+        gles.surfaces[index].drew((0, height));
+        let transfer = Transfer {
+            input: top,
+            input_width: width,
+            input_height: height,
+            input_format: ColorFormat::Rgba8,
+            input_linear: false,
+            output,
+            output_width: width,
+            output_height: height,
+            output_format: ColorFormat::Rgba8,
+            output_tiled: false,
+            copy: (width, height),
+            column: 0,
+            scale: (1, 1),
+            flip: false,
+        };
+        assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
+        assert!(gles.surfaces[index].shown);
     }
 
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
