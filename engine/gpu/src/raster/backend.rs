@@ -72,6 +72,10 @@ impl Vkes {
         self.since = std::time::Instant::now();
         let (passes, skipped, [built, millis], waited) = self.renderer.counted();
         log::info!("vkes in {seconds:.1} s: {passes} render passes, {skipped} draws left out for a pipeline, {built} pipelines built in {millis} ms, {:.2} s waiting for the GPU", waited.as_secs_f32());
+        let odd = vkes::ODD.each_ref().map(|count| count.swap(0, Ordering::Relaxed));
+        if odd != [0; 3] {
+            log::info!("vkes odd screens: {} shown shrunk, {} not shown, {} left to memory", odd[0], odd[1], odd[2]);
+        }
         for line in vkes::moved_report() {
             log::info!("vkes moved {line}");
         }
@@ -250,7 +254,9 @@ fn vulkan() -> Result<Box<Vk>, String> {
 impl Backend {
     pub(crate) fn new() -> Result<Backend, String> {
         if std::env::var_os("ZAKURO_VKES").is_some_and(|value| value != "0") {
-            match vkes::Gles::new().and_then(|renderer| Ok((renderer, gles::Gles::panel_only()?))) {
+            // the panel first: Arm's Vulkan opens the card as it starts, and the
+            // first to open it holds the panel
+            match gles::Gles::panel_only().and_then(|panel| Ok((vkes::Gles::new()?, panel))) {
                 Ok((renderer, panel)) => {
                     let name = format!("the GLES renderer on {}", renderer.name());
                     return Ok(Backend::Vkes(Box::new(Vkes { renderer, panel, name, since: std::time::Instant::now() })));
@@ -563,7 +569,10 @@ impl Backend {
                     let PanelImage::Gpu(now) = *image else { continue };
                     match vk.renderer.shown(now) {
                         Ok(Some((pixels, width, height))) => *image = PanelImage::Pixels(Arc::unwrap_or_clone(pixels), width, height),
-                        Ok(None) => *item = None,
+                        Ok(None) => {
+                            vkes::ODD[1].fetch_add(1, Ordering::Relaxed);
+                            *item = None;
+                        }
                         Err(error) => {
                             log::error!("the GPU could not show a screen, {error}");
                             *item = None;

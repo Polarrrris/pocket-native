@@ -28,6 +28,33 @@ pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
 #[cfg(feature = "gles")]
 pub use raster::gles::{compiling, compiling_stand_ins, loaded_programs, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
 
+static SHARP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// whether a screen a game shrank is shown as it was drawn before that.
+pub fn show_sharp(on: bool) {
+    if SHARP.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        log::info!("supersampled screens shown {}", if on { "as drawn" } else { "shrunk" });
+    }
+}
+
+static DROPPING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// which overdrawn buffers are dropped: 0 both kinds, 1 colour, 2 depth, 3
+/// neither.
+pub fn set_dropping(which: u32) {
+    if DROPPING.swap(which, std::sync::atomic::Ordering::Relaxed) != which {
+        log::info!("dropping overdrawn: {}", ["both", "colour", "depth", "neither"][which.min(3) as usize]);
+    }
+}
+
+pub(crate) fn dropping() -> u32 {
+    DROPPING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn shows_sharp() -> bool {
+    SHARP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// a screen as a GPU image, for a presenter sharing the device.
 #[cfg(feature = "vulkan")]
 /// the Vulkan presenter draws straight from it when both share a device

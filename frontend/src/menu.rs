@@ -27,6 +27,8 @@ enum Field {
     Aspect,
     Resolution,
     Smooth,
+    Sharp,
+    Dropping,
     Stretch,
     Interpolate,
     ShowFps,
@@ -186,7 +188,7 @@ fn sections(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
     let only = |fields: Vec<Field>| fields.into_iter().filter(|&field| useful(field)).collect();
     match page {
         Page::Main => vec![
-            ("Display", only(vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation])),
+            ("Display", only(vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Sharp, Field::Dropping, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation])),
             ("Performance", only(vec![Field::FrameCap, Field::Power])),
             ("This game", (0..profile.options.len()).map(Field::Option).collect()),
             ("Controls", only(vec![Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY, Field::TouchControls, Field::EditControls, Field::Mapping])),
@@ -235,6 +237,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         ),
         Field::Resolution => ("Resolution", if settings.resolution == 1.0 { "Native".into() } else { format!("{}x", settings.resolution) }),
         Field::Smooth => ("Smooth scaling", if settings.smooth { "On" } else { "Off" }.into()),
+        Field::Sharp => ("Supersampled screens", if settings.sharp { "On" } else { "Off" }.into()),
+        Field::Dropping => ("Drop overdrawn", ["Both", "Colour", "Depth", "Off"][settings.dropping.min(3) as usize].into()),
         Field::Stretch => (
             "Fill the display",
             match settings.stretched {
@@ -332,6 +336,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Aspect => settings.aspect = step(&Aspect::ALL, settings.aspect, by),
         Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
         Field::Smooth => settings.smooth = !settings.smooth,
+        Field::Sharp => settings.sharp = !settings.sharp,
+        Field::Dropping => settings.dropping = step(&[0, 1, 2, 3], settings.dropping, by),
         Field::Stretch => {
             let at = Stretch::ALL.iter().position(|&stretch| stretch == settings.stretched).unwrap_or(0) as isize;
             settings.stretched = Stretch::ALL[(at + by).rem_euclid(Stretch::ALL.len() as isize) as usize];
@@ -393,6 +399,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Aspect => "The screens' shape: as on the 3DS, by whole pixels, 4:3, 16:10, 16:9, stretched, or the top one's sides cropped.",
         Field::Resolution => "How sharp the 3D is drawn, times the 3DS's own. Higher takes more GPU. Restart the game for it.",
         Field::Smooth => "Smooths the picture as it is scaled up. Off is sharper, with uneven pixels.",
+        Field::Dropping => "Which buffers another screen draws over are forgotten rather than written back.",
+        Field::Sharp => "Shows a screen a game draws bigger before it is shrunk. Sharper. Native resolution, new Vulkan renderer only.",
         Field::Stretch => "With a screen on each display, the screens stretched over theirs: no bars, but out of shape.",
         Field::Interpolate => "Fills in pictures halfway between a game's, up to 30 or 60 a second.",
         Field::ShowFps => "Displays fps and temps.",

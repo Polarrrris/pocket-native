@@ -163,6 +163,10 @@ pub struct Settings {
     /// the bottom screen in the top one's place.
     pub swapped: bool,
     pub smooth: bool,
+    /// a screen a game draws bigger and shrinks, shown as it was drawn.
+    pub sharp: bool,
+    /// which overdrawn buffers are dropped, as zakuro_gpu::set_dropping takes.
+    pub dropping: u32,
     /// with a screen on each display, which of them fill their displays
     /// rather than keep their shape with bars.
     pub stretched: Stretch,
@@ -211,6 +215,8 @@ impl Default for Settings {
             layout: Layout::BigTop,
             swapped: false,
             smooth: true,
+            sharp: true,
+            dropping: 0,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
             resolution: if strong() { 2.0 } else { 1.0 },

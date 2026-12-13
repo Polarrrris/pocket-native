@@ -167,6 +167,17 @@ pub(crate) fn moved_report() -> Vec<String> {
     all.into_iter().take(12).map(|(what, (times, bytes, micros))| format!("{what}: {times} times, {} KiB, {} ms", bytes >> 10, micros / 1000)).collect()
 }
 
+/// screens shown in ways that may be seen as a flicker, since asked last:
+/// shrunk though an unshrunk picture was held, not shown, and left to memory.
+pub(crate) static ODD: [std::sync::atomic::AtomicU32; 3] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+
+fn odd(which: usize, what: impl FnOnce() -> String) {
+    // the first of each in full, the rest counted
+    if ODD[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        log::info!("odd screen: {}", what());
+    }
+}
+
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// words as their bytes, which is how the GPU reads them on a little-endian
@@ -2953,7 +2964,7 @@ impl Gles {
         // a title that draws its picture bigger and shrinks it has more to
         // show than the panel gets from the buffer: the same transfer
         // without the averaging keeps that for showing
-        let shrunk = self.quarters == 4 && !t.output_tiled && tail.is_none() && t.scale != (1, 1);
+        let shrunk = crate::shows_sharp() && self.quarters == 4 && !t.output_tiled && tail.is_none() && t.scale != (1, 1);
         let fine = match shrunk {
             true => {
                 let worker = self.worker.clone();
@@ -3138,6 +3149,7 @@ impl Gles {
         let first = (addr - s.addr) / row_bytes;
         let shown = s.shadow.get((first * row_bytes) as usize..((first + height) * row_bytes) as usize);
         if s.dirty.is_none() && !shown.is_some_and(|shown| same(guest, shown)) {
+            odd(2, || format!("{:08X} left to memory, which changed", s.addr));
             return None;
         }
         Some(ScreenRef { addr: s.addr, size: (s.width, s.height), format, batch: s.screen_batch, rows: (first, height), columns: width })
@@ -3173,7 +3185,10 @@ impl Gles {
             return Ok(None);
         };
         let surface = &self.surfaces[index];
-        let fine = surface.fine.filter(|fine| finest && fine.at == surface.version);
+        let fine = surface.fine.filter(|fine| finest && crate::shows_sharp() && fine.at == surface.version);
+        if let Some(held) = surface.fine.filter(|_| finest && crate::shows_sharp() && fine.is_none()) {
+            odd(0, || format!("{:08X} shown shrunk, its picture is of version {} and it is at {}", surface.addr, held.at, surface.version));
+        }
         let factor = match fine {
             Some(fine) => (fine.factor.0 * 4, fine.factor.1 * 4),
             None if drawn => (self.quarters, self.quarters),
@@ -3684,8 +3699,8 @@ impl Gles {
                 let s = &mut self.surfaces[other];
                 let done = s.addr != addr
                     && match (kind, s.kind) {
-                        (Kind::Color(_), Kind::Color(_)) => s.shown,
-                        (Kind::Depth(_), Kind::Depth(_)) => true,
+                        (Kind::Color(_), Kind::Color(_)) => s.shown && matches!(crate::dropping(), 0 | 1),
+                        (Kind::Depth(_), Kind::Depth(_)) => matches!(crate::dropping(), 0 | 2),
                         _ => false,
                     };
                 if done {

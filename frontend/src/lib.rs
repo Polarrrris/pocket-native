@@ -549,6 +549,8 @@ pub fn run(mut args: Vec<String>) {
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
         let cap = fixed_cap.unwrap_or(settings.frame_cap as f64);
+        zakuro_gpu::show_sharp(settings.sharp);
+        zakuro_gpu::set_dropping(settings.dropping);
         let unshown = shown_only && as_played && settings.interpolate_to == 0 && frame_number + 1 < presented + (60.0 / cap).ceil() as u64;
         system.skip_frames(skip, unshown, most_skipped);
         let (mut buttons, circle_x, circle_y) = if hotkey { (Default::default(), 0.0, 0.0) } else { input::controls(&keys, &axes, &settings, &game.buttons) };
