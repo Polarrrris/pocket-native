@@ -2,6 +2,9 @@
 
 # Pocket Native
 
+> **Unofficial fork with a Vulkan renderer** for Mali handhelds. See [docs/vulkan](docs/vulkan/README.md).
+> Upstream: [whovian64/pocket-native](https://github.com/whovian64/pocket-native). The links below are upstream's.
+
 Nintendo 3DS games on cheap handhelds and Android, rebuilt for them
 instead of emulated.
 
