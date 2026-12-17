@@ -6834,6 +6834,11 @@ pub(crate) fn render_device(
         .extended_dynamic_state3_color_write_mask(true)
         .extended_dynamic_state3_logic_op_enable(dynamic.logic_op);
     let mut logic_op_state = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default().extended_dynamic_state2_logic_op(true);
+    let dumping = shader_dump(instance, physical).is_some();
+    if dumping {
+        extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+    }
+    let mut executables = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
     // what the GPU shades counted along w/ its times
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
     let features = vk::PhysicalDeviceFeatures::default()
@@ -6859,12 +6864,28 @@ pub(crate) fn render_device(
     if dynamic.logic_op {
         info = info.push_next(&mut logic_op_state);
     }
+    if dumping {
+        info = info.push_next(&mut executables);
+    }
     // safe bc the caller checked the device has all of this
     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
     // safe bc it's a queue the device was made w/
     let queue = unsafe { device.get_device_queue(family, 0) };
     let (_entry, instance) = (entry.clone(), instance.clone());
     Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic })
+}
+
+/// where ZAKURO_SHADER_DUMP asks the programs to be written, their compiler's
+/// statistics logged along, if the driver tells them.
+pub(crate) fn shader_dump(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Option<std::path::PathBuf> {
+    let to = std::env::var_os("ZAKURO_SHADER_DUMP")?;
+    // safe bc the physical device came from this instance
+    let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let told = available.iter().any(|extension| extension.extension_name_as_c_str() == Ok(ash::khr::pipeline_executable_properties::NAME));
+    if !told {
+        log::warn!("this driver tells no shader statistics");
+    }
+    told.then(|| to.into())
 }
 
 /// which of the blend state the device lets draws set as they go, none w/ ZAKURO_STATIC_BLEND set, to compare the two

@@ -5,6 +5,7 @@
 //! texture rows lie as GL has them, the first at t = 0, so window and clip
 //! coordinates carry over unflipped and only the winding turns round.
 
+mod counters;
 mod pipeline;
 mod record;
 mod shader;
@@ -843,6 +844,14 @@ impl Context {
 
     fn keep(&self, program: u32, meta: Meta, [vertex, fragment]: [Vec<u32>; 2]) -> Result<(), String> {
         let modules = [self.shared.module(&vertex)?, self.shared.module(&fragment)?];
+        if let Some(to) = &self.shared.dump {
+            for (stage, words) in [("vert", &vertex), ("frag", &fragment)] {
+                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                if let Err(error) = std::fs::write(to.join(format!("{program}.{stage}.spv")), bytes) {
+                    log::warn!("could not write a shader, {error}");
+                }
+            }
+        }
         let linked = Linked { vertex, fragment, modules, meta };
         self.shared.programs.lock().unwrap().insert(program, Arc::new(linked));
         Ok(())

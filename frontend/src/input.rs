@@ -195,7 +195,12 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
     // sticks on the usual axes
     let rk3562 = rk3562_pad(&name);
     let miyoo = miyoo_pad(&name);
-    RADIAL.store(miyoo, std::sync::atomic::Ordering::Relaxed);
+    // the RG DS Plus's left stick reaches only 86 % of its range to the left
+    let ds_plus = std::fs::read_to_string("/proc/device-tree/compatible").is_ok_and(|ids| ids.split('\0').any(|id| id == "anbernic,rg-ds-plus"));
+    RADIAL.store(miyoo || ds_plus, std::sync::atomic::Ordering::Relaxed);
+    if ds_plus {
+        log::info!("RG DS Plus: the left stick is full at 78 % of its travel");
+    }
     // any other pad numbering select and start the usual way, as ROCKNIX's
     // drivers do, its R36S's r36s_Gamepad among them
     let keys = std::fs::read_to_string(format!("/sys/class/input/{event}/device/capabilities/key")).unwrap_or_default();

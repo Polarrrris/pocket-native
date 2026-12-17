@@ -1910,6 +1910,7 @@ pub struct Gles {
         samplers: rustc_hash::FxHashMap<(bool, Wrap, Wrap, Lod, bool), glow::Sampler>,
     blank: glow::Texture,
     transfer: Option<glow::Program>,
+    plain_transfer: Option<glow::Program>,
     reinterpreter: Option<glow::Program>,
     /// the last draw's colour words and program and what they came from.
     fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
@@ -2063,6 +2064,7 @@ impl Gles {
                 samplers: Default::default(),
                 blank,
                 transfer: None,
+                plain_transfer: None,
                 reinterpreter: None,
                 fragment: None,
                 vertex_words: None,
@@ -2112,6 +2114,7 @@ impl Gles {
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
             self.transfer = Some(self.graphics(PACK_VERTEX_SOURCE, TRANSFER_SOURCE)?);
+            self.plain_transfer = Some(self.graphics(PACK_VERTEX_SOURCE, PLAIN_TRANSFER_SOURCE)?);
             self.reinterpreter = Some(self.graphics(PACK_VERTEX_SOURCE, REINTERPRET_SOURCE)?);
             self.upright = Some(self.graphics(PACK_VERTEX_SOURCE, UPRIGHT_SOURCE)?);
             let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
@@ -2948,15 +2951,23 @@ impl Gles {
                 break (source, target);
             }
         };
-        let program = match self.transfer {
+        let plain = format_index(t.input_format) <= 1 && format_index(t.output_format) <= 2 && t.scale.0 <= 2 && t.scale.1 <= 2;
+        let slot = if plain { self.plain_transfer } else { self.transfer };
+        let program = match slot {
             Some(program) => program,
             None => {
                 let worker = self.worker.clone();
-                let program = worker.run(|| self.graphics(PACK_VERTEX_SOURCE, TRANSFER_SOURCE))?;
-                self.transfer = Some(program);
+                let source = if plain { PLAIN_TRANSFER_SOURCE } else { TRANSFER_SOURCE };
+                let program = worker.run(|| self.graphics(PACK_VERTEX_SOURCE, source))?;
+                *(if plain { &mut self.plain_transfer } else { &mut self.transfer }) = Some(program);
                 program
             }
         };
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let kind = format_index(t.input_format) * 5 + format_index(t.output_format);
+        if SEEN.fetch_or(1 << kind, std::sync::atomic::Ordering::Relaxed) & 1 << kind == 0 {
+            log::info!("display transfer from format {} to {}, shrunk by {:?}: {}", format_index(t.input_format), format_index(t.output_format), t.scale, if plain { "plain shader" } else { "general shader" });
+        }
         let gl = self.gl;
         let t = t.clone();
         let (source_texture, target_texture) = (self.surfaces[source].texture, self.surfaces[target].texture);
@@ -4109,9 +4120,32 @@ impl Gles {
         Ok(())
     }
 
+    /// for ZAKURO_PASS_TIMES: each fill's range once, and what of the
+    /// surfaces it covers.
+    fn note_fill(&self, addr: u32, len: u32, first: u8) {
+        static SEEN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ASKED.get_or_init(|| std::env::var_os("ZAKURO_PASS_TIMES").is_some()) {
+            return;
+        }
+        let Ok(mut seen) = SEEN.lock() else { return };
+        if seen.len() >= 200 || seen.contains(&(addr, len)) {
+            return;
+        }
+        seen.push((addr, len));
+        let covered: Vec<_> = self
+            .surfaces
+            .iter()
+            .filter(|s| s.overlaps(addr, len))
+            .map(|s| format!("{:08X}+{:X} {}x{} {}", s.addr, s.size(), s.width, s.height, if matches!(s.kind, Kind::Depth(_)) { "depth" } else { "colour" }))
+            .collect();
+        log::info!("pass fills: {addr:08X}+{len:X} starting {first:02X}, over [{}]", covered.join(", "));
+    }
+
     /// a fill of exactly a surface with one value, in fast mode, clears it
     /// on the GPU alone and leaves the memory to its next write back.
     pub(crate) fn fill_only(&mut self, addr: u32, len: u32, pattern: &[u8]) -> Result<bool, String> {
+        self.note_fill(addr, len, pattern.first().copied().unwrap_or(0));
         if !crate::fast_with(crate::speedup::CLEARS) {
             return Ok(false);
         }

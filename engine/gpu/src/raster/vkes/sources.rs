@@ -125,6 +125,65 @@ void main() {
 }
 "#;
 
+/// TRANSFER_SOURCE for the formats the screens use, RGBA8 and RGB8 in and
+/// those or RGB565 out: the same bytes written, in floats and without a
+/// quantizing per texel, which on PanVK on a Mali-G31 is slow.
+pub(super) const PLAIN_TRANSFER_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 written;
+uniform highp sampler2D source;
+uniform int input_height;
+uniform int output_height;
+uniform ivec2 scale;
+uniform int flip;
+uniform int input_format;
+uniform int output_format;
+uniform int source_row;
+uniform int source_column;
+uniform int target_row;
+uniform int source_height;
+uniform ivec2 turned;
+
+void main() {
+    ivec2 to = ivec2(gl_FragCoord.xy);
+    if (turned.x != 0) {
+        to = ivec2(turned.x - 1 - to.y, turned.y - 1 - to.x);
+    }
+    ivec2 at = ivec2(to.x, output_height - 1 - target_row - to.y);
+    int x = source_column + at.x * scale.x;
+    int y = at.y * scale.y;
+    int down = -1;
+    if (flip != 0) {
+        y = input_height - 1 - y;
+        down = 1;
+    }
+    int row = source_height - 1 - (source_row + y);
+    vec4 sum = texelFetch(source, ivec2(x, row), 0);
+    if (scale.x == 2) {
+        sum += texelFetch(source, ivec2(x + 1, row), 0);
+    }
+    if (scale.y == 2) {
+        sum += texelFetch(source, ivec2(x, row + down), 0);
+        if (scale.x == 2) {
+            sum += texelFetch(source, ivec2(x + 1, row + down), 0);
+        }
+    }
+    // halves round up, as the integer division does
+    float count = float(scale.x * scale.y);
+    vec4 bytes = floor(sum * (255.0 / count) + 0.5 + 0.25 / count);
+    if (output_format == 2) {
+        // five, six and five bits, each widened by its own top bits
+        vec3 kept = floor(bytes.rgb / vec3(8.0, 4.0, 8.0));
+        bytes.rgb = kept * vec3(8.0, 4.0, 8.0) + floor(kept / vec3(4.0, 16.0, 4.0));
+    }
+    written = bytes / 255.0;
+    if (input_format == 1 || output_format != 0) {
+        written.a = 1.0;
+    }
+}
+"#;
+
 /// a surface's pixels from another's drawn over the same memory in another
 /// format or layout, through the bytes memory would hold, as a write back
 /// and an upload would make them.
@@ -729,9 +788,71 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     if *UNROLLED.get_or_init(|| crate::switch("ZAKURO_UNROLLED_STAND_INS", "the generic program's stages written out")) {
         out = out.replace("    if (DYNAMIC != 0u) {\n        // the generic program, which reads every stage's registers", "    if (false) {\n        // the generic program, which reads every stage's registers");
     }
+    // ZAKURO_NO_UNIFORM_LOADS: the draw's uniform block stood in for by values
+    // worked from one push constant, which the compiler can't know, for
+    // telling what reading the block costs a program. Not for playing.
+    static STOOD_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *STOOD_IN.get_or_init(|| crate::switch("ZAKURO_NO_UNIFORM_LOADS", "the draw's uniforms stood in for, for measuring")) {
+        out = without_uniform_block(&out);
+    }
+    // ZAKURO_NO_DISCARD: the alpha test left in but throwing nothing away,
+    // for telling what it costs. Not for playing.
+    static NO_DISCARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_DISCARD.get_or_init(|| crate::switch("ZAKURO_NO_DISCARD", "no fragment discarded, for measuring")) {
+        out = out.replace("discard;", ";");
+    }
+    // ZAKURO_FLAT_FRAGMENT: only the vertex colour, nothing sampled, lit,
+    // combined or discarded, for telling what a pass spends in its fragment
+    // programs from what it spends around them. Not for playing.
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FLAT.get_or_init(|| crate::switch("ZAKURO_FLAT_FRAGMENT", "flat fragment programs, for measuring")) {
+        out = out.replacen("void main() {\n", "void main() {\n    out_color = in_color;\n#ifdef WRITES_DEPTH\n    gl_FragDepth = fragment_depth();\n#endif\n    return;\n", 1);
+    }
     out
 }
 
+
+/// a fragment program with the Draw block's members made globals, filled at
+/// the start of main from a push constant that is zero: alpha references stay
+/// zero and colours a half, so that nothing is left undrawn.
+fn without_uniform_block(source: &str) -> String {
+    let Some(start) = source.find("layout(std140, binding = 3) uniform Draw {") else { return source.to_owned() };
+    let Some(length) = source[start..].find("\n};\n") else { return source.to_owned() };
+    let body = &source[start..start + length];
+    let (mut globals, mut fill, mut k) = (String::from("uniform uint opaque;\n"), String::new(), 0u32);
+    for line in body.lines().skip(1).map(str::trim).filter(|line| !line.starts_with("//")) {
+        let Some((kind, name)) = line.trim_end_matches(';').split_once(' ') else { continue };
+        globals += &format!("{kind} {name};\n");
+        let (name, count) = match name.split_once('[') {
+            Some((name, count)) => (name, count.trim_end_matches(']').parse().unwrap_or(0)),
+            None => (name, 0),
+        };
+        for n in 0..count.max(1) {
+            let at = if count == 0 { name.to_owned() } else { format!("{name}[{n}]") };
+            let mut set = |to: String, kind: &str| {
+                k += 1;
+                let worked = format!("opaque * {k}u");
+                let value = match (kind, name) {
+                    ("uvec4", _) => format!("uvec4({worked})"),
+                    (_, "reference") => format!("vec4(float({worked}))"),
+                    _ => format!("vec4(0.5 + float({worked}))"),
+                };
+                fill += &format!("    {to} = {value};\n");
+            };
+            if kind == "Light" {
+                for field in ["specular0", "specular1", "diffuse", "ambient", "position", "direction", "spot", "distance"] {
+                    set(format!("{at}.{field}"), "vec4");
+                }
+                set(format!("{at}.flags"), "uvec4");
+            } else {
+                set(at, kind);
+            }
+        }
+    }
+    let stood_in = format!("{globals}void stand_in() {{\n{fill}}}\n");
+    let out = format!("{}{stood_in}{}", &source[..start], &source[start + length + "\n};\n".len()..]);
+    out.replacen("void main() {\n", "void main() {\n    stand_in();\n", 1)
+}
 
 pub(super) const PRESENT_SOURCE: &str = r#"#version 310 es
 precision highp float;

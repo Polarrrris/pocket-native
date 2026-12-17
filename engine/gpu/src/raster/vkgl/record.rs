@@ -97,6 +97,17 @@ pub(crate) struct Recorder {
     uniform_sets: HashMap<[u64; 4], vk::DescriptorSet>,
     storage_sets: HashMap<[u64; 2], vk::DescriptorSet>,
     blank: Image,
+    /// for ZAKURO_PASS_TIMES: a texture reading as white, bound in place of
+    /// every texture of the draws with a depth buffer while the file
+    /// /storage/prof/white-textures is there.
+    white: Image,
+    whiten: bool,
+    /// for ZAKURO_PASS_TIMES: while /storage/prof/fresh-attachments is there,
+    /// passes with a depth buffer start cleared, colour black and depth as
+    /// far as the opening draw's test goes, rather than loading. not for
+    /// playing.
+    fresh: bool,
+    far: f32,
     dummy: Memory,
     constants: Vec<Memory>,
     constants_at: usize,
@@ -109,6 +120,30 @@ pub(crate) struct Recorder {
     skipped: u32,
     waited: std::time::Duration,
     submits: u64,
+    /// for finding where the GPU's time goes, ZAKURO_PASS_TIMES: every pass
+    /// handed over on its own and waited for. None as usual.
+    times: Option<Times>,
+}
+
+/// a pass's colour and depth sizes, zeros for one it has none of; (all zeros
+/// is the work between passes: uploads, copies and barriers).
+type Shape = [u32; 4];
+
+#[derive(Default)]
+struct Times {
+    draws: u32,
+    /// times begun, draws and microseconds by shape.
+    by_shape: HashMap<Shape, (u32, u32, u64)>,
+    /// draws and vertices of each program drawn with a depth buffer, by the
+    /// colour's size.
+    by_program: HashMap<([u32; 2], u32), (u32, u64)>,
+    /// for passes with a depth buffer: how many began, how many of those
+    /// cleared colour and depth, clears within a pass, and the box every
+    /// draw's viewport and scissor kept to, as left, top, right, bottom.
+    begun: [u32; 4],
+    drawn_box: Option<[i32; 4]>,
+    /// for ZAKURO_PASS_COUNTERS besides.
+    counters: Option<super::counters::Counters>,
 }
 
 fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
@@ -247,6 +282,7 @@ impl Recorder {
             let uniform_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(128).pool_sizes(&sizes), None).map_err(failed("make a descriptor pool"))?;
             let queries = device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(QUERIES), None).map_err(failed("make a query pool"))?;
             let blank = make_image(&shared, &memory_types, 1, glow::RGBA8, 1, 1, [glow::RED, glow::GREEN, glow::BLUE, glow::ALPHA])?;
+            let white = make_image(&shared, &memory_types, 1, glow::RGBA8, 1, 1, [glow::ONE; 4])?;
             let dummy = make_memory(&shared, &memory_types, 64 << 10, false)?;
             std::ptr::write_bytes(dummy.mapped, 0, dummy.size);
             Ok(Recorder {
@@ -268,6 +304,10 @@ impl Recorder {
                 uniform_sets: Default::default(),
                 storage_sets: Default::default(),
                 blank,
+                white,
+                whiten: false,
+                fresh: false,
+                far: 1.0,
                 dummy,
                 constants: Vec::new(),
                 constants_at: 0,
@@ -280,6 +320,7 @@ impl Recorder {
                 skipped: 0,
                 waited: Default::default(),
                 submits: 0,
+                times: std::env::var_os("ZAKURO_PASS_TIMES").map(|_| Times { counters: std::env::var_os("ZAKURO_PASS_COUNTERS").and_then(|_| super::counters::Counters::open()), ..Times::default() }),
             })
         }
     }
@@ -293,6 +334,7 @@ impl Recorder {
     }
 
     pub fn counted(&mut self) -> (u32, u32, std::time::Duration) {
+        self.report_times();
         (std::mem::take(&mut self.passes), std::mem::take(&mut self.skipped), std::mem::take(&mut self.waited))
     }
 
@@ -330,10 +372,74 @@ impl Recorder {
     }
 
     fn end_pass(&mut self) {
-        if self.pass.take().is_some() {
+        if let Some(pass) = self.pass.take() {
             let device = self.device();
             // SAFETY: a pass is open in the main command buffer
             unsafe { device.cmd_end_rendering(self.frames[self.at].main) };
+            if self.times.is_some() {
+                let size = |texture: u32| self.images.get(&texture).map_or([0, 0], |image| [image.width, image.height]);
+                let ([w, h], [dw, dh]) = (size(pass.color), size(pass.depth));
+                self.time([w, h, dw, dh]);
+            }
+        }
+    }
+
+    /// hands over what is recorded, waits for it, and counts the time under
+    /// a shape.
+    fn time(&mut self, shape: Shape) {
+        if self.times.is_none() || !self.recording {
+            return;
+        }
+        let since = std::time::Instant::now();
+        let serial = self.serial;
+        // clearing what others did since the last pass
+        if let Some(counters) = self.times.as_mut().and_then(|times| times.counters.as_mut()) {
+            counters.read();
+        }
+        self.submit();
+        self.wait(serial);
+        let micros = since.elapsed().as_micros() as u64;
+        if let Some(times) = &mut self.times {
+            if let Some(counters) = &mut times.counters {
+                counters.pass(shape);
+            }
+            let draws = if shape == [0; 4] { 0 } else { std::mem::take(&mut times.draws) };
+            let held = times.by_shape.entry(shape).or_default();
+            *held = (held.0 + 1, held.1 + draws, held.2 + micros);
+        }
+    }
+
+    fn report_times(&mut self) {
+        let Some(times) = &mut self.times else { return };
+        let whiten = std::path::Path::new("/storage/prof/white-textures").exists();
+        if whiten != self.whiten {
+            self.whiten = whiten;
+            log::info!("pass times: textures of the draws with depth now {}", if whiten { "white" } else { "their own" });
+        }
+        if let Some(counters) = &mut times.counters {
+            counters.report();
+        }
+        let [begun, color_cleared, depth_cleared, within] = std::mem::take(&mut times.begun);
+        if let Some([left, top, right, bottom]) = times.drawn_box.take() {
+            log::info!("pass loads: {begun} passes with depth, colour cleared in {color_cleared}, depth in {depth_cleared}, {within} clears within one, drawn from {left},{top} to {right},{bottom}");
+        }
+        let fresh = std::path::Path::new("/storage/prof/fresh-attachments").exists();
+        if fresh != self.fresh {
+            self.fresh = fresh;
+            log::info!("pass times: passes with depth now {}", if fresh { "start cleared" } else { "load what was there" });
+        }
+        let mut all: Vec<_> = times.by_shape.drain().collect();
+        all.sort_by_key(|(_, (.., micros))| std::cmp::Reverse(*micros));
+        let total: u64 = all.iter().map(|(_, (.., micros))| micros).sum();
+        log::info!("pass times: {} ms in all", total / 1000);
+        for ([w, h, dw, dh], (count, draws, micros)) in all.into_iter().take(12) {
+            let what = if [w, h, dw, dh] == [0; 4] { "between passes".to_string() } else { format!("colour {w}x{h} depth {dw}x{dh}") };
+            log::info!("pass times: {what}: {count} times, {draws} draws, {} ms, {:.2} ms each", micros / 1000, micros as f64 / 1000.0 / count as f64);
+        }
+        let mut programs: Vec<_> = times.by_program.drain().collect();
+        programs.sort_by_key(|(_, (_, vertices))| std::cmp::Reverse(*vertices));
+        for (([w, h], program), (draws, vertices)) in programs.into_iter().take(24) {
+            log::info!("pass programs: {w}x{h} program {program}: {draws} draws, {vertices} vertices");
         }
     }
 
@@ -342,6 +448,10 @@ impl Recorder {
             return;
         }
         self.end_pass();
+        // ending a timed pass hands it over itself
+        if !self.recording {
+            return;
+        }
         let device = self.device();
         let frame = &mut self.frames[self.at];
         // SAFETY: both buffers are recording, the fence is unsignalled
@@ -541,6 +651,9 @@ impl Recorder {
         let attachment = [vk::ClearAttachment { aspect_mask: image.aspect, color_attachment: 0, clear_value: value }];
         let rect = [vk::ClearRect { rect: vk::Rect2D { offset: Default::default(), extent }, base_array_layer: 0, layer_count: 1 }];
         let device = self.device();
+        if let Some(times) = self.times.as_mut().filter(|_| self.pass.as_ref().is_some_and(|pass| pass.depth != 0)) {
+            times.begun[3] += 1;
+        }
         // SAFETY: the pass open has the image as this attachment
         unsafe { device.cmd_clear_attachments(self.frames[self.at].main, &attachment, &rect) };
     }
@@ -811,14 +924,14 @@ impl Recorder {
         })
     }
 
-    fn sampler_set(&mut self, state: &State, linked: &Linked, textures: [u32; UNITS as usize]) -> Option<vk::DescriptorSet> {
+    fn sampler_set(&mut self, state: &State, linked: &Linked, textures: [u32; UNITS as usize], white: bool) -> Option<vk::DescriptorSet> {
         let mut images = [(vk::ImageView::null(), vk::Sampler::null()); UNITS as usize];
         for (unit, held) in images.iter_mut().enumerate() {
             let texture = if linked.meta.units & 1 << unit != 0 { textures[unit] } else { 0 };
             let sampler = state.sampler_states.get(&state.samplers[unit]).copied().unwrap_or_default();
             let sampler = self.sampler(sampler);
             let view = self.images.get(&texture).map_or(self.blank.view, |image| if self.stencil_mode.get(&texture) == Some(&true) { image.stencil_view } else { image.view });
-            *held = (view, sampler);
+            *held = (if white { self.white.view } else { view }, sampler);
         }
         let device = self.device();
         let key = images.map(|(view, sampler)| (vk::Handle::as_raw(view), vk::Handle::as_raw(sampler)));
@@ -916,19 +1029,21 @@ impl Recorder {
         if self.draws >= DRAWS_BEFORE_SUBMIT {
             self.submit();
         }
+        // so that the pass's time is its own
+        self.time([0; 4]);
         let extent = [color, depth].iter().filter_map(|t| self.images.get(t)).fold(None, |least: Option<vk::Extent2D>, image| {
             Some(least.map_or(vk::Extent2D { width: image.width, height: image.height }, |e| vk::Extent2D { width: e.width.min(image.width), height: e.height.min(image.height) }))
         })?;
         let cmd = self.main();
         let device = self.device();
         let serial = self.serial;
-        let mut attachment = |texture: u32, layout: vk::ImageLayout| {
+        let mut attachment = |texture: u32, layout: vk::ImageLayout, fresh: Option<vk::ClearValue>| {
             let image = self.images.get_mut(&texture)?;
             // a barrier even in the same layout: the pass before may have
             // drawn into it
             barrier(&device, cmd, image, layout);
             image.used = serial;
-            let clear = image.clear.take();
+            let clear = image.clear.take().or(fresh);
             Some(
                 vk::RenderingAttachmentInfo::default()
                     .image_view(image.attach)
@@ -938,14 +1053,27 @@ impl Recorder {
                     .clear_value(clear.unwrap_or_default()),
             )
         };
-        let colors: Vec<_> = attachment(color, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).into_iter().collect();
-        let depths = attachment(depth, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let mut cleared = [false; 2];
+        let fresh = self.fresh && depth != 0;
+        let black = fresh.then(vk::ClearValue::default);
+        let far = fresh.then_some(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: self.far, stencil: 0 } });
+        let colors: Vec<_> = attachment(color, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, black).into_iter().collect();
+        let depths = attachment(depth, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, far);
         let mut info = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: Default::default(), extent }).layer_count(1).color_attachments(&colors);
         if let Some(depths) = &depths {
             info = info.depth_attachment(depths).stencil_attachment(depths);
         }
         // SAFETY: recording, every attachment in its layout
         unsafe { device.cmd_begin_rendering(cmd, &info) };
+        cleared[0] = colors.first().is_some_and(|attachment| attachment.load_op == vk::AttachmentLoadOp::CLEAR);
+        cleared[1] = depths.as_ref().is_some_and(|attachment| attachment.load_op == vk::AttachmentLoadOp::CLEAR);
+        if depth != 0 {
+            if let Some(times) = &mut self.times {
+                times.begun[0] += 1;
+                times.begun[1] += u32::from(cleared[0]);
+                times.begun[2] += u32::from(cleared[1]);
+            }
+        }
         self.passes += 1;
         self.pass = Some(Pass { color, depth, extent });
         Some(extent)
@@ -1029,8 +1157,22 @@ impl Recorder {
             let device = self.device();
             barrier(&device, cmd, &mut self.blank, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
+        if self.white.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+            self.end_pass();
+            let cmd = self.main();
+            let device = self.device();
+            barrier(&device, cmd, &mut self.white, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+        self.far = if matches!(state.depth_func, glow::GREATER | glow::GEQUAL) { 0.0 } else { 1.0 };
         let Some(extent) = self.pass([color, depth]) else { return };
-        let Some(samplers) = self.sampler_set(state, &linked, textures) else { return };
+        if let Some(times) = self.times.as_mut().filter(|_| depth != 0) {
+            let [x, y, w, h] = state.viewport;
+            let [sx, sy, sw, sh] = if state.scissor_test { state.scissor } else { state.viewport };
+            let kept = [x.max(sx), y.max(sy), (x + w).min(sx + sw), (y + h).min(sy + sh)];
+            let held = times.drawn_box.unwrap_or(kept);
+            times.drawn_box = Some([held[0].min(kept[0]), held[1].min(kept[1]), held[2].max(kept[2]), held[3].max(kept[3])]);
+        }
+        let Some(samplers) = self.sampler_set(state, &linked, textures, self.whiten && depth != 0) else { return };
         let Some((uniforms, uniform_offsets, storage, storage_offset)) = self.buffer_sets(state) else { return };
         let (mut buffers, mut offsets, mut strides) = ([vk::Buffer::null(); 16], [0u64; 16], [0u64; 16]);
         for slot in 0..16 {
@@ -1119,6 +1261,14 @@ impl Recorder {
             }
         }
         self.draws += 1;
+        if let Some(times) = &mut self.times {
+            times.draws += 1;
+            if let Some(image) = self.pass.as_ref().filter(|pass| pass.depth != 0).and_then(|pass| self.images.get(&pass.color)) {
+                let held = times.by_program.entry(([image.width, image.height], state.program)).or_default();
+                let (Call::Arrays { count, .. } | Call::Elements { count, .. }) = call;
+                *held = (held.0 + 1, held.1 + u64::from(count));
+            }
+        }
     }
 }
 

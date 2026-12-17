@@ -41,6 +41,8 @@ pub(crate) struct Shared {
     pub layout: vk::PipelineLayout,
     pub cache: vk::PipelineCache,
     cache_path: Option<std::path::PathBuf>,
+    /// where programs are written, when asked for.
+    pub dump: Option<std::path::PathBuf>,
     pub programs: Mutex<HashMap<u32, Arc<Linked>>>,
     pub names: AtomicU32,
     built: Mutex<HashMap<Key, Built>>,
@@ -55,6 +57,13 @@ impl Shared {
     pub fn new(device: Arc<SharedDevice>, cache_path: Option<std::path::PathBuf>) -> Result<Arc<Shared>, String> {
         let vk_device = device.device.clone();
         let failed = |what: &'static str| move |error: vk::Result| format!("could not {what}, {error}");
+        let dump = crate::raster::vulkan::shader_dump(&device.instance, device.physical);
+        if let Some(to) = &dump {
+            let _ = std::fs::create_dir_all(to);
+        }
+        // a pipeline out of the cache has no statistics to tell, and the
+        // cache kept for playing is left alone
+        let cache_path = cache_path.filter(|_| dump.is_none());
         let depth_format = crate::raster::vulkan::depth_format(&device.instance, device.physical).ok_or("the GPU can't draw into a depth and stencil format")?;
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let binding = |binding: u32, ty: vk::DescriptorType| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stages);
@@ -78,6 +87,7 @@ impl Shared {
                 layout,
                 cache,
                 cache_path,
+                dump,
                 programs: Default::default(),
                 names: AtomicU32::new(1),
                 built: Default::default(),
@@ -218,9 +228,45 @@ impl Shared {
             .dynamic_state(&dynamic)
             .layout(self.layout)
             .push_next(&mut rendering);
+        let info = if self.dump.is_some() { info.flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) } else { info };
         // SAFETY: the modules and layout are live, the cache takes several
         // threads at once
-        unsafe { self.device.device.create_graphics_pipelines(self.cache, &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| error)
+        let pipeline = unsafe { self.device.device.create_graphics_pipelines(self.cache, &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| error)?;
+        if self.dump.is_some() {
+            self.tell(key.program, pipeline);
+        }
+        Ok(pipeline)
+    }
+
+    /// the compiler's statistics of a program's stages, logged once.
+    fn tell(&self, program: u32, pipeline: vk::Pipeline) {
+        static TOLD: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+        if !TOLD.lock().unwrap().insert(program) {
+            return;
+        }
+        let executables = ash::khr::pipeline_executable_properties::Device::new(&self.device.instance, &self.device.device);
+        // SAFETY: the pipeline is live and was made to be asked
+        unsafe {
+            let Ok(stages) = executables.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(pipeline)) else { return };
+            for (index, stage) in stages.iter().enumerate() {
+                let asked = vk::PipelineExecutableInfoKHR::default().pipeline(pipeline).executable_index(index as u32);
+                let Ok(statistics) = executables.get_pipeline_executable_statistics(&asked) else { continue };
+                let told: Vec<String> = statistics
+                    .iter()
+                    .map(|one| {
+                        let value = match one.format {
+                            vk::PipelineExecutableStatisticFormatKHR::BOOL32 => (one.value.b32 != 0).to_string(),
+                            vk::PipelineExecutableStatisticFormatKHR::INT64 => one.value.i64.to_string(),
+                            vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => format!("{:.3}", one.value.f64),
+                            _ => one.value.u64.to_string(),
+                        };
+                        format!("{}={value}", one.name_as_c_str().map_or_else(|_| "?".into(), |name| name.to_string_lossy()))
+                    })
+                    .collect();
+                let name = stage.name_as_c_str().map_or_else(|_| "?".into(), |name| name.to_string_lossy());
+                log::info!("shader stats: program {program} {name}: {}", told.join(", "));
+            }
+        }
     }
 
     /// the driver's compiled pipelines, for the next start.
