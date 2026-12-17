@@ -1,50 +1,50 @@
-# Pocket Native Vulkan 版優化清單（2026-12-12）
+# Pocket Native Vulkan: optimisation list (2026-12-12)
 
-來源：G = 本專案 GLES 渲染器；A = Azahar 上游；RF = Azahar RF；M = 本次量測或程式檢查。
-Azahar 是 GPL-3.0，本專案是 MIT：只參考做法，不複製程式碼。
+Sources: G = this project's GLES renderer; A = upstream Azahar; RF = Azahar RF; M = measured or found by reading the code here.
+Azahar is GPL-3.0 and this project is MIT, so Azahar was used for ideas only and no code was copied.
 
-## 已完成
-- 頂點陣列交給 GPU 運算，未變的陣列留在 GPU 記憶體 (G)
-- 重疊緩衝區在 GPU 上直接複製 (G)：AA5 47% → 70%
-- 像素半精度 (G)：量不出差別
-- AA5 上畫面半解析度 (M)：70% 左右 → 93–99%
-- display transfer 一對一快速路徑 (M)：AA5 到 100%
-- plain-math、clears（兩部分）(G)：量不出差別
+## Done
+- Vertex arrays are handed to the GPU to process, and unchanged arrays stay in GPU memory (G)
+- Overlapping buffers are copied directly on the GPU (G): AA5 47% -> 70%
+- Half-precision pixels (G): no measurable difference
+- Half-resolution screen on AA5 (M): about 70% -> 93-99%
+- One-to-one fast path for display transfers (M): AA5 reaches 100%
+- plain-math and clears, in two parts (G): no measurable difference
 
-## 未完成
+## Not done
 
-### A. Mali 基本功
-1. 每個大 render pass 後先送出 (A、RF)
-2. 用不到的深度不載入、不儲存 (RF)
-3. ETC1 貼圖保持壓縮 (G、RF)
-4. 顏色緩衝區拿掉 compute 標記，讓 AFBC 生效 (M、RF)
-5. 縮小 barrier 範圍，讓頂點和像素工作重疊 (M)
+### A. Mali basics
+1. Submit after each large render pass (A, RF)
+2. Don't load or store depth that is never used (RF)
+3. Keep ETC1 textures compressed (G, RF)
+4. Drop the compute usage flag from colour buffers so AFBC can take effect (M, RF)
+5. Narrow the barriers so vertex and fragment work can overlap (M)
 
-### B. 每次繪製的成本
-6. 頂點走硬體讀取 (G、A)
-7. 合併相似的小繪製 (G)：Mario Kart 7 在 R36S 快 23–36%（原始碼註解）
-8. 跳過畫面外的模型 (G)
+### B. Per-draw cost
+6. Fetch vertices in hardware (G, A)
+7. Merge similar small draws (G): Mario Kart 7 is 23-36% faster on the R36S (per a source comment)
+8. Skip models that are off screen (G)
 
-### C. 省掉多餘工作
-9. 貼圖來自剛畫好的緩衝區時直接取樣 (G)
-10. 單色全畫面繪製改成清除 (RF)
-11. 跳過不會被看到的工作、重複的指令列表 (RF)，較複雜
-12. AA5：略過不同寬度緩衝區之間的複製 (M)：最多約 3 ms，可能破圖
+### C. Avoid redundant work
+9. Sample a texture directly when it comes from a buffer that was just drawn (G)
+10. Turn single-colour full-screen draws into clears (RF)
+11. Skip work that will never be seen, and duplicate command lists (RF); more complex
+12. AA5: skip copies between buffers of different widths (M): up to about 3 ms, may corrupt the picture
 
-### D. shader 卡頓
-13. 開機時預先編譯用過的組合 (G、A)
-14. 替身 shader (G、RF)
-15. 多個編譯執行緒，急用的優先 (A)
-16. 直接產生 SPIR-V，省掉 GLSL 編譯 (RF)
-17. 管線快取按遊戲分檔（目前全部遊戲共用一個）(M)
+### D. Shader stutter
+13. Precompile the combinations seen before at boot (G, A)
+14. Stand-in shaders (G, RF)
+15. Several compile threads, urgent ones first (A)
+16. Generate SPIR-V directly and skip the GLSL compile (RF)
+17. Split the pipeline cache per game (it is currently shared by all games) (M)
 
-### 低優先（目前 CPU 不是瓶頸，或效益不明）
-18. 另開執行緒錄製 GPU 指令 (A)
-19. 深度資料上傳先在一般記憶體整理 (A)
-20. spots：抽樣檢查資料是否改變 (G)
+### Low priority (the CPU is not the bottleneck at the moment, or the benefit is unclear)
+18. Record GPU commands on a separate thread (A)
+19. Arrange depth data in ordinary memory before uploading it (A)
+20. spots: sample the data to check whether it changed (G)
 
-## 不靠改程式
-- GLES 版 3D Land 用 `--precache` 重建，開機預先編譯 3D 模型的 shader
+## Without changing code
+- For the GLES build of 3D Land, rebuild with `--precache` so that the 3D models' shaders are precompiled at boot
 
-## 達標條件
-3D Land 和 AA5 在固定位置，Vulkan 版幀數高過 GLES 版。一次裝一項、量一項，沒效果就拿掉。
+## Goal
+3D Land and AA5, at fixed positions, run at a higher frame rate on the Vulkan build than on the GLES build. Install one item, measure one item, and take it out again if it has no effect.

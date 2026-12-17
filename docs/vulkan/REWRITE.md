@@ -1,51 +1,49 @@
-# Vulkan 渲染器重寫：以 GLES 版為底（2026-12-12）
+# Vulkan renderer rewrite, based on the GLES one (2026-12-12)
 
-## 原則
-- 複製 engine/gpu/src/raster/gles.rs 和 gles/ 到新目錄，只把 GL 呼叫（約 550 處）換成 Vulkan。
-  決策邏輯（合併繪製、畫面外剔除、頂點常駐、貼圖快取、緩衝區接管與轉格式、背景編譯、替身）照搬。
-- GLES 版不動。舊 Vulkan 版（vulkan.rs，移植自 Zakuro）保留當備案；新版用開關選擇，追上後才換預設。
-- 通用做法，不做單一遊戲特例。
+## Principles
+- Copy engine/gpu/src/raster/gles.rs and gles/ to a new directory and only replace the GL calls (about 550) with Vulkan.
+  Copy the decision logic as it is: draw merging, off-screen culling, resident vertices, the texture cache, buffer takeover and format conversion, background compilation, stand-ins.
+- The GLES renderer is left alone. The old Vulkan renderer (vulkan.rs, ported from Zakuro) stays as a fallback. The new one is picked with a switch and becomes the default only once it has caught up.
+- General methods only, nothing specific to a single game.
 
-## 已驗證
-- engine/gpu/shaders/raster.frag（GLES 版的像素 shader）是 #version 450 + specialization constant，
-  glslc 可直接編成 SPIR-V。不需要在執行期編 GLSL。
-  要改：alpha0..2 在 binding 3..5，和 Draw/Tables 區塊撞號，Vulkan 版要換號。
-- sources.rs 對它做的文字特化（展開 combiner、展開光照、半精度）改成 spec constant 或預先建好的變體。
+## Verified
+- engine/gpu/shaders/raster.frag (the GLES renderer's pixel shader) is `#version 450` plus specialization constants, and glslc can compile it to SPIR-V directly. No GLSL compile is needed at run time.
+  To change: alpha0..2 are at bindings 3..5 and collide with the Draw/Tables blocks, so the Vulkan build has to renumber them.
+- The text specialisations that sources.rs applies to it (unrolling the combiners, unrolling lighting, half precision) become specialization constants or prebuilt variants.
 
-## 階段（每階段可在掌機上看）
-1. 骨架：指令執行緒與工作佇列、裝置、繪製用的緩衝區與貼圖、像素 shader、畫面輸出。目標：看得到畫面。
-2. 緩衝區與搬移：adopt / reinterpret / texture_copy / display_transfer。
-   用繪製流程取代 compute，畫面緩衝區不再需要 STORAGE，AFBC 才能生效。
-3. 繪製：頂點常駐、硬體讀取、合併繪製、畫面外剔除。
-4. 頂點 shader 翻譯、背景編譯、替身、開機預先編譯（沿用 states.rs）。
-5. 掌機調校，追上 GLES 版後換成預設。
+## Stages (each can be checked on the handheld)
+1. Skeleton: command thread and work queue, device, buffers and textures for drawing, pixel shader, screen output. Goal: a picture appears.
+2. Buffers and transfers: adopt / reinterpret / texture_copy / display_transfer.
+   Replace compute with the draw path, so screen buffers no longer need STORAGE and AFBC can work.
+3. Drawing: resident vertices, hardware fetch, draw merging, off-screen culling.
+4. Vertex shader translation, background compilation, stand-ins, precompile at boot (reuse states.rs).
+5. Handheld tuning. Make it the default once it has caught up with the GLES renderer.
 
-## 進度
-- 2026-12-12 階段 1 開始：底層 engine/gpu/src/raster/vk2.rs（貼圖、目標、管線快取、動態狀態、繪製、讀回）完成。
-  像素 shader 由 shaders/vk2/build.sh 從 GLES 版產生（只改 alpha 貼圖的 binding 為 5..7；改 raster.frag 後要重跑）。
-  頂點 shader 沿用 shaders/vk/raster.vert.spv。測試：`../test.sh vk2`（VM 編譯、Deck 的 RADV 上執行）通過，未在 Mali 上跑。
-- 2026-12-12 暫存器→狀態/uniform/常數（vk2/pica.rs，沿用 GLES 的 fragment_constants）完成，測試通過。
-- 2026-12-12 渲染器本體第一版（vk2/renderer.rs，ZAKURO_VK2=1）裝上掌機：CPU 算頂點、CPU 做畫面傳輸、畫面經記憶體顯示。等使用者看畫面。
-- 2026-12-12 階段 2 裝上掌機（adc44d6）：傳輸、貼圖複製、螢幕畫面、畫好的緩衝區當貼圖、adopt/reinterpret 都在 GPU；面板用的 GLES 不再準備遊戲 shader。等使用者看畫面與統計。
-- 下一步（階段 3）：頂點在 GPU 計算（硬體讀取、頂點常駐）、合併繪製、畫面外剔除。
-- vk2 待補：描述子集超過每幀 4096 個時要換幀；上傳改用獨立指令緩衝區，避免打斷繪製流程。
+## Progress
+- 2026-12-12 stage 1 started: the base layer engine/gpu/src/raster/vk2.rs (textures, targets, pipeline cache, dynamic state, draw, readback) is done.
+  The pixel shader is generated from the GLES renderer by shaders/vk2/build.sh (only the alpha textures' bindings change, to 5..7; rerun it after changing raster.frag).
+  The vertex shader reuses shaders/vk/raster.vert.spv. Test: `../test.sh vk2` (build on the VM, run on the Deck's RADV) passes. Not run on Mali.
+- 2026-12-12 registers -> state/uniforms/constants (vk2/pica.rs, reusing GLES's fragment_constants) done, tests pass.
+- 2026-12-12 first version of the renderer itself (vk2/renderer.rs, ZAKURO_VK2=1) installed on the handheld: vertices computed on the CPU, screen transfers on the CPU, the picture shown through memory. Waiting for the user to look at the picture.
+- 2026-12-12 stage 2 installed on the handheld (adc44d6): transfers, texture copies, screen pictures, drawn buffers used as textures, adopt/reinterpret all on the GPU; the GLES used for the panel no longer prepares game shaders. Waiting for the user to look at the picture and the statistics.
+- Next (stage 3): vertices computed on the GPU (hardware fetch, resident vertices), draw merging, off-screen culling.
+- Still to add in vk2: switch frames when there are more than 4096 descriptor sets per frame; uploads should use a separate command buffer so they don't interrupt the draw flow.
 
 ## Stage 3 (2026-12-12): installed, awaiting device run
-- vk2/shade.rs: vertex programs translated on a thread (glsl_vk, binding 6 moved
-  to 8), fetched arrays bound as vertex buffers, unchanging ones kept in a 48 MiB heap.
-  CPU shades while a program translates, geometry shaders, partial tiles.
-- Pipeline cache kept in $ZAKURO_DATA/vk2-pipelines.bin.
-- Still to do: draw merging, offscreen culling.
+- vk2/shade.rs: vertex programs are translated on a thread (glsl_vk, binding 6 moved to 8), fetched arrays are bound as vertex buffers, and arrays that don't change are kept in a 48 MiB heap.
+  The CPU shades while a program is being translated; geometry shaders; partial tiles.
+- The pipeline cache is kept in $ZAKURO_DATA/vk2-pipelines.bin.
+- Still to do: draw merging, off-screen culling.
 
-## 重做（2026-12-12）：照原則做，GLES 版的程式原樣跑在 Vulkan 上
-vk2 是另寫的繪圖器，沒照上面的原則；同樣的畫面顯卡時間是 GLES 版的約 3.7 倍（3D Land）。改為：
-- raster/vkgl/：gles.rs、gles/ 用到的 glow 子集（約 110 個函式），以 Vulkan 實作（狀態追蹤、管線、render pass）。
-- raster/vkes.rs、vkes/：gles.rs、gles/ 的複製品，`glow` 換成 vkgl，決策邏輯不改。
-- shader：GLES 版的 GLSL 文字在掌機上用 glslang（靜態連結）編成 SPIR-V；loose uniform 改寫成 push constant。
-- 建置：VM 映像 pocket-native-build:cxx（原映像 + g++-8 交叉編譯器），連結 libstdc++ 靜態。
-- 面板輸出照 vk2：畫面讀回記憶體，由 GLES 顯示。
-- 開關：ZAKURO_VKES=1。vk2 與舊版保留。
-- 2026-12-12 完成並裝上掌機（4140de5，pocket-native.vkes，遊戲資料夾有 use-vkes 時由 run-vulkan.sh 啟用）。
-  Deck RADV 上 ZAKURO_VKES=1 整套 GPU 測試 156/156 通過（GLES 版測試改指向 vkes 的 18 項含在內）。
-  Vulkan 驗證層未跑（自動模式不允許載入下載的函式庫）。掌機上未驗證。
-  與 GLES 版刻意不同：三個 compute shader 改為全螢幕繪製；螢幕畫面晚一張讀回；翻譯頂點 shader 的管線背景編譯、編好前該繪製略過。
+## Redo (2026-12-12): follow the principles, run the GLES renderer's code as it is on Vulkan
+vk2 is a separate renderer that did not follow the principles above. For the same picture its GPU time is about 3.7 times the GLES renderer's (3D Land). It was redone like this:
+- raster/vkgl/: the subset of glow that gles.rs and gles/ use (about 110 functions), implemented on Vulkan (state tracking, pipelines, render passes).
+- raster/vkes.rs, vkes/: copies of gles.rs and gles/ with `glow` replaced by vkgl; the decision logic is unchanged.
+- Shaders: the GLES renderer's GLSL text is compiled to SPIR-V on the handheld with glslang (statically linked); loose uniforms are rewritten as push constants.
+- Build: VM image pocket-native-build:cxx (the original image plus the g++-8 cross compiler), with libstdc++ linked statically.
+- Panel output as in vk2: the screen picture is read back to memory and shown by GLES.
+- Switch: ZAKURO_VKES=1. vk2 and the old renderer are kept.
+- 2026-12-12 finished and installed on the handheld (4140de5, pocket-native.vkes, enabled by run-vulkan.sh when the game folder has a use-vkes file).
+  With ZAKURO_VKES=1 on the Deck's RADV the whole GPU test suite passes, 156/156 (including 18 GLES tests that were pointed at vkes).
+  The Vulkan validation layers were not run (the automatic mode does not allow loading downloaded libraries). Not verified on the handheld.
+  Deliberate differences from the GLES renderer: three compute shaders became full-screen draws; the screen picture is read back one frame later; pipelines for translated vertex shaders are compiled in the background, and the draw is skipped until they are ready.
