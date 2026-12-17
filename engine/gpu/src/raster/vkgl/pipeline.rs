@@ -57,14 +57,14 @@ impl Shared {
     pub fn new(device: Arc<SharedDevice>, cache_path: Option<std::path::PathBuf>) -> Result<Arc<Shared>, String> {
         let vk_device = device.device.clone();
         let failed = |what: &'static str| move |error: vk::Result| format!("could not {what}, {error}");
-        let dump = crate::raster::vulkan::shader_dump(&device.instance, device.physical);
+        let dump = crate::device::shader_dump(&device.instance, device.physical);
         if let Some(to) = &dump {
             let _ = std::fs::create_dir_all(to);
         }
         // a pipeline out of the cache has no statistics to tell, and the
         // cache kept for playing is left alone
         let cache_path = cache_path.filter(|_| dump.is_none());
-        let depth_format = crate::raster::vulkan::depth_format(&device.instance, device.physical).ok_or("the GPU can't draw into a depth and stencil format")?;
+        let depth_format = crate::device::depth_format(&device.instance, device.physical).ok_or("the GPU can't draw into a depth and stencil format")?;
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let binding = |binding: u32, ty: vk::DescriptorType| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(ty).descriptor_count(1).stage_flags(stages);
         let samplers: Vec<_> = (0..UNITS).map(|unit| binding(unit, vk::DescriptorType::COMBINED_IMAGE_SAMPLER)).collect();

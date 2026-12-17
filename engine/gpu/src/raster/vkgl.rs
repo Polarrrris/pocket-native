@@ -249,7 +249,7 @@ fn decode(mut bytes: &[u8]) -> Option<(Meta, [Vec<u32>; 2])> {
 impl Context {
     /// a context on a device of its own.
     pub fn new(cache_path: Option<std::path::PathBuf>) -> Result<Context, String> {
-        let device = Arc::new(crate::raster::vulkan::own_device()?);
+        let device = Arc::new(crate::device::own_device()?);
         Ok(Context::on(Shared::new(device, cache_path)?))
     }
 

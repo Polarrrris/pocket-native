@@ -8,18 +8,21 @@ renderer here, not there.
 
 ## What is in it
 
-Three renderers live under `engine/gpu/src/raster/`:
+One Vulkan renderer, `vkes`, under `engine/gpu/src/raster/`: the GLES renderer's decision logic
+(draw merging, off-screen culling, resident vertices, the texture cache, buffer takeover, background
+compilation) run on Vulkan through a small `glow` replacement (`vkgl/`). The GLES renderer's GLSL is
+compiled to SPIR-V on the device. Switch: `ZAKURO_VKES=1`. The GLES renderer is untouched and stays the default.
 
-| Path | What it is | Switch |
-|---|---|---|
-| `vulkan.rs`, `vulkan/` | Renderer ported from [Zakuro](https://github.com/fearkov/zakuro) (MIT): GPU vertex shading, guest-memory-backed buffers, pipeline cache, specialised pixel shader. The one the optimisation list below is about. | `run-vulkan.sh` |
-| `vkes.rs`, `vkes/`, `vkgl.rs`, `vkgl/` | The GLES renderer's decision logic run on Vulkan through a small `glow` replacement (`vkgl`), with GLSL compiled to SPIR-V on the device. | `ZAKURO_VKES=1` |
-| `vk2.rs`, `vk2/` | An earlier from-scratch Vulkan renderer, kept as a fallback. | `ZAKURO_VK2=1` |
+`device.rs` holds the Vulkan device and GPU choice (Vulkan 1.3, dynamic rendering, a depth format).
 
-Design notes, in the order they were written:
+Two earlier Vulkan renderers were removed once `vkes` took over: `vulkan.rs` (ported from
+[Zakuro](https://github.com/fearkov/zakuro), MIT) and `vk2` (a from-scratch rewrite that ran about 3.7 times
+slower than GLES on the same picture). They are still in the history, tag `before-vkes-only`.
+
+Design notes (they describe the renderers as they were, including the removed ones):
 
 - [REWRITE.md](REWRITE.md): why `vkes` exists and how its stages were laid out.
-- [OPTIMIZATIONS.md](OPTIMIZATIONS.md): what is done and what is not.
+- [OPTIMIZATIONS.md](OPTIMIZATIONS.md): what is done and what is not. Items marked done were first made in `vulkan.rs`; whether `vkes` has each one has not been checked.
 
 ## Status
 

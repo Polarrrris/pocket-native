@@ -1333,11 +1333,6 @@ impl Gpu {
         #[cfg(feature = "gles")]
         #[allow(unused_mut)]
         let mut hardware = self.resources.hardware.is_some();
-        // the Vulkan renderer draws no twins
-        #[cfg(feature = "vulkan")]
-        {
-            hardware &= !self.resources.hardware.as_ref().is_some_and(|h| h.is_vulkan() || !h.packs());
-        }
         #[cfg(not(feature = "gles"))]
         let hardware = false;
         if !hardware || self.twins.off || !self.immediate.vertices.is_empty() {

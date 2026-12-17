@@ -13,14 +13,9 @@ pub(crate) mod host;
 #[cfg(feature = "gles")]
 pub(crate) mod gles;
 #[cfg(feature = "vulkan")]
-#[allow(dead_code)]
-pub(crate) mod vulkan;
-#[cfg(feature = "vulkan")]
 mod vkes;
 #[cfg(feature = "vulkan")]
 mod vkgl;
-#[cfg(feature = "vulkan")]
-mod vk2;
 #[cfg(feature = "vulkan")]
 mod backend;
 #[cfg(feature = "vulkan")]
@@ -2382,9 +2377,6 @@ pub fn draw<M: GpuMemory>(
             if rasterize(registers, memory, resources, vertices) != NOT_FETCHED {
                 return vertex_count;
             }
-        } else {
-            #[cfg(feature = "vulkan")]
-            backend::SKIPPED[backend::UNFETCHED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
     let (unique, order) = if indexed {
@@ -2434,8 +2426,6 @@ pub fn draw_immediate<M: GpuMemory>(
         .iter()
         .map(|attributes| map_inputs(registers, REG_VS_BLOCK, &attributes[..count]))
         .collect();
-    #[cfg(feature = "vulkan")]
-    backend::SKIPPED[backend::IMMEDIATE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let vertices = Vertices::Unshaded { vertex_shader, geometry_shader, inputs: &inputs, order: None };
     rasterize(registers, memory, resources, vertices)
 }
@@ -2635,20 +2625,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     if let (Some((vertex_shader, inputs, order, fetched)), Some(hardware)) = (unshaded, resources.hardware.as_mut()) {
         let target = &state.target;
         let whole = target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8);
-        // the Vulkan renderer only shades what it has the raw arrays of
-        #[cfg(feature = "vulkan")]
-        let takes = fetched.is_some() || !hardware.is_vulkan();
-        #[cfg(not(feature = "vulkan"))]
-        let takes = true;
-        #[cfg(feature = "vulkan")]
-        if takes && hardware.is_vulkan() {
-            if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
-                backend::SKIPPED[backend::GEOMETRY].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else if !whole {
-                backend::SKIPPED[backend::PARTIAL_TILES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        if takes && hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
+        if hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
             let vertex = |i: usize| match fetched {
                 Some((_, counted, _)) => counted[i],
                 None => order.map_or(i, |order| order[i]) as u32,
